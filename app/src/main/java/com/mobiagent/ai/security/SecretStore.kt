@@ -14,7 +14,7 @@ import javax.crypto.spec.GCMParameterSpec
 class SecretString(private val value: String) {
     fun reveal(): String = value
     fun isBlank(): Boolean = value.isBlank()
-    override fun toString(): String = "SecretString(••••${value.takeLast(2)})"
+    override fun toString(): String = "SecretString(••••)"
     override fun equals(other: Any?): Boolean = other is SecretString && other.value == value
     override fun hashCode(): Int = value.hashCode()
 }

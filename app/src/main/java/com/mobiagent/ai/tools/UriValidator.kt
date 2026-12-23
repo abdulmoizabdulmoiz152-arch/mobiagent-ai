@@ -13,6 +13,9 @@ object UriValidator {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return "URL is empty"
         if (trimmed.length > 2048) return "URL is too long"
+        if (trimmed.any { it.isWhitespace() || it.isISOControl() }) {
+            return "URI contains whitespace or control characters"
+        }
         val uri = try {
             URI(trimmed)
         } catch (e: Exception) {

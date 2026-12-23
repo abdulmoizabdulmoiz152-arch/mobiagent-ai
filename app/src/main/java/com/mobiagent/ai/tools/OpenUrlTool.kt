@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import com.mobiagent.ai.data.LocalNoteDao
 import com.mobiagent.ai.data.LocalNoteEntity
+import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
 import java.net.URLEncoder
 
@@ -42,8 +43,10 @@ class OpenUriTool(private val context: Context) : DeviceTool {
                 message = "Opened link in the handling app (handoff). Content not read.",
                 evidence = "VIEW intent accepted by resolver"
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            ToolResult(false, "Could not open link: ${e.message?.take(120)}", errorCode = ToolErrorCode.INTERNAL_ERROR)
+            ToolResult(false, "Could not open link (${e.javaClass.simpleName}).", errorCode = ToolErrorCode.INTERNAL_ERROR)
         }
     }
 }
@@ -93,8 +96,10 @@ class OpenAppTool(private val context: Context) : DeviceTool {
                         message = "Launched ${app.ifEmpty { pkg }} (launch intent accepted).",
                         evidence = "Launch intent started for $pkg"
                     )
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
-                    ToolResult(false, "Could not launch $pkg: ${e.message?.take(120)}", errorCode = ToolErrorCode.INTERNAL_ERROR)
+                    ToolResult(false, "Could not launch $pkg (${e.javaClass.simpleName}).", errorCode = ToolErrorCode.INTERNAL_ERROR)
                 }
             }
         }
@@ -156,8 +161,10 @@ class CreateLocalNoteTool(private val noteDao: LocalNoteDao) : DeviceTool {
                     errorCode = ToolErrorCode.POSTCONDITION_NOT_MET
                 )
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            ToolResult(false, "Could not save note: ${e.message?.take(120)}", errorCode = ToolErrorCode.INTERNAL_ERROR)
+            ToolResult(false, "Could not save note (${e.javaClass.simpleName}).", errorCode = ToolErrorCode.INTERNAL_ERROR)
         }
     }
 }
@@ -192,8 +199,10 @@ class ShareTextTool(private val context: Context) : DeviceTool {
                 message = "Share sheet opened with your draft. Nothing is sent until you choose a recipient and send.",
                 evidence = "Chooser started; delivery not claimed"
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            ToolResult(false, "Could not open share sheet: ${e.message?.take(120)}", errorCode = ToolErrorCode.INTERNAL_ERROR)
+            ToolResult(false, "Could not open share sheet (${e.javaClass.simpleName}).", errorCode = ToolErrorCode.INTERNAL_ERROR)
         }
     }
 }
@@ -228,8 +237,10 @@ class WebSearchHandoffTool(private val context: Context) : DeviceTool {
                 message = "Opened a browser search for \"$query\" (handoff only — I have not read the results).",
                 evidence = "Browser VIEW intent accepted for encoded query"
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            ToolResult(false, "Could not open browser: ${e.message?.take(120)}", errorCode = ToolErrorCode.INTERNAL_ERROR)
+            ToolResult(false, "Could not open browser (${e.javaClass.simpleName}).", errorCode = ToolErrorCode.INTERNAL_ERROR)
         }
     }
 }

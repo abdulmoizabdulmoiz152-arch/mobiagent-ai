@@ -148,7 +148,7 @@ class GeminiProvider(
         }
         val safeMessage = if (message.isBlank()) "HTTP $code" else message.take(200)
         return when {
-            code == 400 && (apiStatus == "INVALID_ARGUMENT" && safeMessage.contains("API key", true) || apiStatus == "FAILED_PRECONDITION") ->
+            code == 400 && ((apiStatus == "INVALID_ARGUMENT" && safeMessage.contains("API key", true)) || apiStatus == "FAILED_PRECONDITION") ->
                 ProviderError(ProviderErrorCode.AUTH_FAILED, "API key rejected: $safeMessage")
             code == 401 || code == 403 ->
                 ProviderError(ProviderErrorCode.AUTH_FAILED, "Authentication failed: $safeMessage")
@@ -212,10 +212,19 @@ class GeminiProvider(
         val key = apiKey.trim()
         validateKeyCharacters(key)?.let { return ProviderResult.Failure(it) }
         val model = modelId.trim().ifBlank { defaultModelId }
+        val encodedModel = encodeModelPath(model)
+        if (encodedModel.isBlank()) {
+            return ProviderResult.Failure(
+                ProviderError(
+                    ProviderErrorCode.INVALID_REQUEST,
+                    "Model ID is invalid. Enter a valid Gemini model ID in Settings."
+                )
+            )
+        }
         return try {
             val body = buildRequestBody(prompt, systemInstruction)
             val request = Request.Builder()
-                .url("$baseUrl/models/${encodeModelPath(model)}:generateContent")
+                .url("$baseUrl/models/$encodedModel:generateContent")
                 .header("x-goog-api-key", key)
                 .post(body.toRequestBody(JSON_MEDIA_TYPE))
                 .build()

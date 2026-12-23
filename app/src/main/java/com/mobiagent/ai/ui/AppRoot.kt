@@ -2,6 +2,7 @@ package com.mobiagent.ai.ui
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -44,7 +45,7 @@ fun AppRoot(viewModel: HomeViewModel) {
             }
         }
     ) { padding ->
-        Box(modifier = Modifier.fillMaxSize().padding(padding)) {
+        Box(modifier = Modifier.fillMaxSize().padding(padding).imePadding()) {
             when (tab) {
                 0 -> HomeScreen(
                     viewModel = viewModel,
@@ -52,7 +53,7 @@ fun AppRoot(viewModel: HomeViewModel) {
                     onOpenSettings = { tab = 2 },
                     onOpenTasks = { tab = 1 }
                 )
-                1 -> TasksScreen(viewModel = viewModel, onOpenHome = { tab = 0 })
+                1 -> TasksScreen(viewModel = viewModel, ui = ui, onOpenHome = { tab = 0 })
                 else -> SettingsScreen(viewModel = viewModel, ui = ui)
             }
         }

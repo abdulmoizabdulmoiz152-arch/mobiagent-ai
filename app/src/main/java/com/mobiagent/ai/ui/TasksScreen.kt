@@ -26,7 +26,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 
 @Composable
-fun TasksScreen(viewModel: HomeViewModel, onOpenHome: () -> Unit) {
+fun TasksScreen(viewModel: HomeViewModel, ui: AgentUiState, onOpenHome: () -> Unit) {
     val tasks by viewModel.tasks.collectAsState()
     val selectedSteps by viewModel.selectedSteps.collectAsState()
     var expandedId by remember { mutableStateOf<Long?>(null) }
@@ -48,6 +48,14 @@ fun TasksScreen(viewModel: HomeViewModel, onOpenHome: () -> Unit) {
             if (tasks.isNotEmpty()) {
                 TextButton(onClick = viewModel::clearHistory) { Text("Clear history") }
             }
+        }
+
+        ui.dataNotice?.let { notice ->
+            Text(
+                notice,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error
+            )
         }
 
         if (tasks.isEmpty()) {

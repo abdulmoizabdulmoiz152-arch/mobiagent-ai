@@ -41,64 +41,89 @@ class VoiceController(private val context: Context) {
     private var recognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+    private var ttsUnavailable = false
     private var pendingSpeech: Triple<String, String, (() -> Unit)?>? = null
     private var utteranceDone: (() -> Unit)? = null
-    private var shutdown = false
 
     private val utteranceId = "mobiagent_tts_utterance"
 
     init {
         tts = try {
             TextToSpeech(context.applicationContext) { status ->
-                onMain {
-                    if (shutdown) return@onMain
-                    if (status == TextToSpeech.SUCCESS) {
-                        ttsReady = true
-                        try {
-                            tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                                override fun onStart(id: String?) {
-                                    onMain { _speaking.value = true }
-                                }
-
-                                override fun onDone(id: String?) {
-                                    onMain {
-                                        _speaking.value = false
-                                        val done = utteranceDone
-                                        utteranceDone = null
-                                        done?.invoke()
-                                    }
-                                }
-
-                                @Deprecated("Deprecated in Java")
-                                override fun onError(id: String?) {
-                                    onMain {
-                                        _speaking.value = false
-                                        _voiceNotice.value = "Voice playback failed; response is shown as text."
-                                    }
-                                }
-
-                                override fun onError(id: String?, errorCode: Int) {
-                                    onMain {
-                                        _speaking.value = false
-                                        _voiceNotice.value = "Voice playback failed ($errorCode); response is shown as text."
-                                    }
-                                }
-                            })
-                        } catch (e: Exception) {
-                            _voiceNotice.value = "Voice playback unavailable; responses are shown as text."
-                        }
-                        pendingSpeech?.let { (text, tag, done) ->
-                            pendingSpeech = null
-                            doSpeak(text, tag, done)
-                        }
-                    } else {
-                        _voiceNotice.value = "Voice output unavailable on this device — responses are shown as text."
-                    }
-                }
+                mainHandler.post { handleTtsInit(status) }
             }
         } catch (e: Exception) {
+            ttsUnavailable = true
             _voiceNotice.value = "Voice output unavailable on this device — responses are shown as text."
             null
+        }
+    }
+
+    private fun handleTtsInit(status: Int) {
+        if (status == TextToSpeech.SUCCESS) {
+            val engine = tts
+            if (engine == null) {
+                ttsUnavailable = true
+                ttsReady = false
+                _speaking.value = false
+                _voiceNotice.value = "Voice output unavailable on this device — responses are shown as text."
+                val pendingDone = pendingSpeech?.third
+                pendingSpeech = null
+                pendingDone?.invoke()
+                return
+            }
+            ttsReady = true
+            try {
+                engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(id: String?) {
+                        onMain { _speaking.value = true }
+                    }
+
+                    override fun onDone(id: String?) {
+                        onMain {
+                            _speaking.value = false
+                            val done = utteranceDone
+                            utteranceDone = null
+                            done?.invoke()
+                        }
+                    }
+
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(id: String?) {
+                        onMain {
+                            _speaking.value = false
+                            _voiceNotice.value = "Voice playback failed; response is shown as text."
+                            val done = utteranceDone
+                            utteranceDone = null
+                            done?.invoke()
+                        }
+                    }
+
+                    override fun onError(id: String?, errorCode: Int) {
+                        onMain {
+                            _speaking.value = false
+                            _voiceNotice.value = "Voice playback failed ($errorCode); response is shown as text."
+                            val done = utteranceDone
+                            utteranceDone = null
+                            done?.invoke()
+                        }
+                    }
+                })
+            } catch (e: Exception) {
+                _voiceNotice.value = "Voice playback unavailable; responses are shown as text."
+            }
+            pendingSpeech?.let { (text, tag, done) ->
+                pendingSpeech = null
+                doSpeak(text, tag, done)
+            }
+        } else {
+            ttsUnavailable = true
+            ttsReady = false
+            val pendingDone = pendingSpeech?.third
+            pendingSpeech = null
+            _speaking.value = false
+            _voiceNotice.value = "Voice output unavailable on this device — responses are shown as text."
+            pendingDone?.invoke()
         }
     }
 
@@ -131,22 +156,18 @@ class VoiceController(private val context: Context) {
 
                             override fun onError(error: Int) {
                                 _isListening.value = false
-                                _voiceNotice.value = when (error) {
-                                    SpeechRecognizer.ERROR_AUDIO -> "Audio recording error — try again."
-                                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is required for voice input."
-                                    SpeechRecognizer.ERROR_NETWORK,
-                                    SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Speech recognition needs a network connection."
-                                    SpeechRecognizer.ERROR_NO_MATCH -> "No speech recognized — try again or type your command."
-                                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Speech recognizer is busy — try again."
-                                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected — tap Push to talk and try again."
-                                    else -> "Speech recognition error ($error). You can type your command instead."
-                                }
+                                _voiceNotice.value = speechErrorMessage(error)
                             }
 
                             override fun onResults(results: Bundle?) {
                                 _isListening.value = false
                                 val text = firstTranscript(results)
-                                if (!text.isNullOrBlank()) _transcript.value = text
+                                if (!text.isNullOrBlank()) {
+                                    _transcript.value = text
+                                    _voiceNotice.value = null
+                                } else {
+                                    _voiceNotice.value = "No speech recognized — try again or type your command."
+                                }
                             }
 
                             override fun onPartialResults(partialResults: Bundle?) {
@@ -176,7 +197,7 @@ class VoiceController(private val context: Context) {
     }
 
     private fun firstTranscript(bundle: Bundle?): String? = try {
-        bundle?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+        chooseTranscript(bundle?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION))
     } catch (e: Exception) {
         null
     }
@@ -201,7 +222,14 @@ class VoiceController(private val context: Context) {
             return
         }
         onMain {
+            if (ttsUnavailable || tts == null) {
+                _speaking.value = false
+                _voiceNotice.value = "Voice output unavailable on this device — responses are shown as text."
+                onDone?.invoke()
+                return@onMain
+            }
             if (!ttsReady) {
+                pendingSpeech?.third?.invoke()
                 pendingSpeech = Triple(text, languageTag, onDone)
                 _voiceNotice.value = "Preparing voice output…"
                 return@onMain
@@ -211,7 +239,13 @@ class VoiceController(private val context: Context) {
     }
 
     private fun doSpeak(text: String, languageTag: String, onDone: (() -> Unit)?) {
-        val engine = tts ?: return
+        val engine = tts
+        if (engine == null) {
+            _speaking.value = false
+            _voiceNotice.value = "Voice output unavailable on this device — responses are shown as text."
+            onDone?.invoke()
+            return
+        }
         val requested = Locale.forLanguageTag(languageTag)
         val langResult = try {
             engine.setLanguage(requested)
@@ -264,24 +298,30 @@ class VoiceController(private val context: Context) {
         onMain {
             runCatching { tts?.stop() }
             _speaking.value = false
+            val pendingDone = pendingSpeech?.third
             pendingSpeech = null
             val done = utteranceDone
             utteranceDone = null
+            pendingDone?.invoke()
             done?.invoke()
         }
     }
 
-    fun shutdown() {
-        onMain {
-            shutdown = true
-            runCatching { recognizer?.destroy() }
-            recognizer = null
-            runCatching { tts?.stop() }
-            runCatching { tts?.shutdown() }
-            tts = null
-            ttsReady = false
-            _isListening.value = false
-            _speaking.value = false
+    companion object {
+        internal fun speechErrorMessage(error: Int): String = when (error) {
+            SpeechRecognizer.ERROR_AUDIO -> "Audio recording error — try again."
+            SpeechRecognizer.ERROR_CLIENT -> "Speech recognizer error — try again or type your command."
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is required for voice input."
+            SpeechRecognizer.ERROR_NETWORK,
+            SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Speech recognition needs a network connection."
+            SpeechRecognizer.ERROR_NO_MATCH -> "No speech recognized — try again or type your command."
+            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Speech recognizer is busy — try again."
+            SpeechRecognizer.ERROR_SERVER -> "Speech recognition server error — try again or type your command."
+            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected — tap Push to talk and try again."
+            else -> "Speech recognition error ($error). You can type your command instead."
         }
+
+        internal fun chooseTranscript(results: List<String>?): String? =
+            results?.firstOrNull { it.isNotBlank() }?.trim()?.takeIf { it.isNotBlank() }
     }
 }

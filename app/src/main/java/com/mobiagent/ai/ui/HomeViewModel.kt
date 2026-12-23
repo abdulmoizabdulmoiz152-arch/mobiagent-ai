@@ -3,19 +3,23 @@ package com.mobiagent.ai.ui
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.room.withTransaction
 import com.mobiagent.ai.AppContainer
 import com.mobiagent.ai.MobiAgentApplication
 import com.mobiagent.ai.agent.PendingApproval
 import com.mobiagent.ai.data.TaskEntity
 import com.mobiagent.ai.data.TaskStepEntity
+import com.mobiagent.ai.data.deleteTaskCascade
 import com.mobiagent.ai.providers.ProviderResult
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -39,6 +43,7 @@ data class AgentUiState(
     val modelId: String = "gemini-3.5-flash-lite",
     val testing: Boolean = false,
     val connectionResult: String? = null,
+    val dataNotice: String? = null,
     val thinking: Boolean = false,
     val messages: List<ChatMessage> = emptyList(),
     val draftCommand: String = "",
@@ -89,6 +94,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     val uiState: StateFlow<AgentUiState> = _uiState
 
     val tasks: StateFlow<List<TaskEntity>> = container.db.taskDao().observeRecent()
+        .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val latestSteps: StateFlow<List<TaskStepEntity>> = tasks
@@ -97,6 +103,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         .flatMapLatest { id ->
             if (id < 0) flowOf(emptyList()) else container.db.taskStepDao().observeForTask(id)
         }
+        .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     private val selectedTaskId = MutableStateFlow<Long?>(null)
@@ -105,9 +112,11 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         .flatMapLatest { id ->
             if (id == null) flowOf(emptyList()) else container.db.taskStepDao().observeForTask(id)
         }
+        .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     private var activeTaskJob: Job? = null
+    private var taskGeneration = 0L
     private var nextMessageId = 1L
 
     /**
@@ -124,13 +133,26 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                onError?.invoke(e)
+                val onErrorHandler = onError
+                if (onErrorHandler != null) {
+                    onErrorHandler(e)
+                } else {
+                    _uiState.update {
+                        it.copy(dataNotice = "A background update failed. Please try again.")
+                    }
+                }
             }
         }
     }
 
     init {
-        launchSafely {
+        launchSafely(
+            onError = {
+                _uiState.update {
+                    it.copy(dataNotice = "Could not load saved preferences. Defaults are in use.")
+                }
+            }
+        ) {
             container.prefsStore.prefs.collect { prefs ->
                 _uiState.update {
                     it.copy(
@@ -190,12 +212,23 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
             }
             _uiState.update { it.copy(assistantOn = true, statusLine = status) }
         } else {
+            val wasThinking = _uiState.value.thinking
+            taskGeneration++
             activeTaskJob?.cancel()
+            activeTaskJob = null
             container.approvals.cancelPending()
             container.voice.cancelListening()
             container.voice.stopSpeaking()
             _uiState.update {
-                it.copy(assistantOn = false, statusLine = "OFF — assistant inactive", isListening = false)
+                it.copy(
+                    assistantOn = false,
+                    thinking = false,
+                    statusLine = "OFF — assistant inactive",
+                    isListening = false,
+                    messages = if (wasThinking) {
+                        it.messages + ChatMessage(id = nextMessageId++, fromUser = false, text = "Stopped.")
+                    } else it.messages
+                )
             }
         }
     }
@@ -324,7 +357,8 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                 messages = it.messages + ChatMessage(id = nextMessageId++, fromUser = true, text = text)
             )
         }
-        activeTaskJob = viewModelScope.launch {
+        val generation = ++taskGeneration
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
                 val outcome = runCancellableCatching {
                     container.engine.executeCommand(
@@ -334,16 +368,21 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                         modelId = model,
                         localeTag = locale,
                         onReply = { reply ->
+                            if (taskGeneration != generation) return@executeCommand
+                            val shouldSpeak = reply != "Stopped." &&
+                                _uiState.value.ttsEnabled &&
+                                _uiState.value.assistantOn
                             _uiState.update {
                                 it.copy(messages = it.messages + ChatMessage(id = nextMessageId++, fromUser = false, text = reply))
                             }
-                            if (_uiState.value.ttsEnabled && _uiState.value.assistantOn) {
+                            if (shouldSpeak) {
                                 container.voice.speak(reply, locale)
                             }
                         }
                     )
                 }
                 outcome.onFailure { error ->
+                    if (taskGeneration != generation) return@onFailure
                     val errorText = "Something went wrong while handling that command: ${readableFailure(error)}"
                     _uiState.update {
                         it.copy(
@@ -356,15 +395,23 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             } finally {
-                _uiState.update {
-                    if (it.assistantOn) {
-                        it.copy(thinking = false, statusLine = "READY — type or speak a command")
-                    } else {
-                        it.copy(thinking = false, statusLine = "OFF — assistant inactive")
+                if (taskGeneration == generation) {
+                    activeTaskJob = null
+                    _uiState.update { state ->
+                        if (!state.thinking) {
+                            state
+                        } else {
+                            state.copy(
+                                thinking = false,
+                                statusLine = if (state.assistantOn) "READY — type or speak a command" else "OFF — assistant inactive"
+                            )
+                        }
                     }
                 }
             }
         }
+        activeTaskJob = job
+        job.start()
     }
 
     fun startListening() {
@@ -407,6 +454,8 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun stopTask() {
+        val wasThinking = _uiState.value.thinking
+        taskGeneration++
         activeTaskJob?.cancel()
         activeTaskJob = null
         container.approvals.cancelPending()
@@ -415,25 +464,48 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         _uiState.update {
             it.copy(
                 thinking = false,
-                statusLine = if (it.assistantOn) "READY — stopped" else "OFF — assistant inactive"
+                isListening = false,
+                statusLine = if (it.assistantOn) "READY — stopped" else "OFF — assistant inactive",
+                messages = if (wasThinking) {
+                    it.messages + ChatMessage(id = nextMessageId++, fromUser = false, text = "Stopped.")
+                } else it.messages
             )
         }
     }
 
+    private fun savePreference(errorText: String, block: suspend () -> Unit) {
+        launchSafely(
+            onError = {
+                _uiState.update { it.copy(dataNotice = errorText) }
+            }
+        ) {
+            block()
+            _uiState.update { it.copy(dataNotice = null) }
+        }
+    }
+
     fun setTtsEnabled(enabled: Boolean) {
-        launchSafely { container.prefsStore.setTtsEnabled(enabled) }
+        savePreference("Could not save the voice preference. Please try again.") {
+            container.prefsStore.setTtsEnabled(enabled)
+        }
     }
 
     fun setDarkTheme(enabled: Boolean) {
-        launchSafely { container.prefsStore.setDarkTheme(enabled) }
+        savePreference("Could not save the theme preference. Please try again.") {
+            container.prefsStore.setDarkTheme(enabled)
+        }
     }
 
     fun setLanguage(tag: String) {
-        launchSafely { container.prefsStore.setLanguageTag(tag) }
+        savePreference("Could not save the language preference. Please try again.") {
+            container.prefsStore.setLanguageTag(tag)
+        }
     }
 
     fun setModelId(modelId: String) {
-        launchSafely { container.prefsStore.setModelId(modelId) }
+        savePreference("Could not save the model preference. Please try again.") {
+            container.prefsStore.setModelId(modelId.trim())
+        }
     }
 
     fun selectTask(taskId: Long?) {
@@ -441,10 +513,21 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun deleteTask(taskId: Long) {
-        launchSafely {
-            container.db.taskStepDao().deleteForTask(taskId)
-            container.db.taskDao().deleteById(taskId)
+        launchSafely(
+            onError = {
+                _uiState.update { it.copy(dataNotice = "Could not delete the task. Please try again.") }
+            }
+        ) {
+            container.db.withTransaction {
+                deleteTaskCascade(
+                    taskDao = container.db.taskDao(),
+                    stepDao = container.db.taskStepDao(),
+                    approvalDao = container.db.approvalDao(),
+                    taskId = taskId
+                )
+            }
             if (selectedTaskId.value == taskId) selectedTaskId.value = null
+            _uiState.update { it.copy(dataNotice = null) }
         }
     }
 
@@ -453,15 +536,23 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun clearHistory() {
-        launchSafely {
-            container.db.approvalDao().deleteAll()
-            container.db.taskStepDao().deleteAll()
-            container.db.taskDao().deleteAll()
+        launchSafely(
+            onError = {
+                _uiState.update { it.copy(dataNotice = "Could not clear task history. Please try again.") }
+            }
+        ) {
+            container.db.withTransaction {
+                container.db.approvalDao().deleteAll()
+                container.db.taskStepDao().deleteAll()
+                container.db.taskDao().deleteAll()
+            }
             selectedTaskId.value = null
+            _uiState.update { it.copy(dataNotice = null) }
         }
     }
 
     fun clearAllData() {
+        taskGeneration++
         activeTaskJob?.cancel()
         activeTaskJob = null
         container.approvals.cancelPending()
@@ -470,7 +561,10 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         launchSafely(
             onError = {
                 _uiState.update {
-                    it.copy(statusLine = "Could not clear all local data. Please try again.")
+                    it.copy(
+                        dataNotice = "Could not clear all local data. Please try again.",
+                        statusLine = "Could not clear all local data. Please try again."
+                    )
                 }
             }
         ) {
@@ -479,23 +573,37 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
             }
             container.secretStore.deleteAll()
             container.prefsStore.clear()
+            selectedTaskId.value = null
             _uiState.update {
                 it.copy(
+                    assistantOn = false,
                     messages = emptyList(),
+                    draftCommand = "",
                     hasApiKey = false,
                     connectionResult = null,
+                    dataNotice = null,
                     thinking = false,
+                    isListening = false,
+                    isSpeaking = false,
+                    voiceNotice = null,
                     pendingApproval = null,
-                    statusLine = "All local app data cleared. System permissions must be revoked in Android Settings."
+                    darkTheme = true,
+                    ttsEnabled = true,
+                    responseLanguageTag = "en-US",
+                    modelId = "gemini-3.5-flash-lite",
+                    statusLine = "OFF — all local app data cleared"
                 )
             }
-            selectedTaskId.value = null
         }
     }
 
     override fun onCleared() {
+        taskGeneration++
         activeTaskJob?.cancel()
-        container.voice.shutdown()
+        activeTaskJob = null
+        container.approvals.cancelPending()
+        container.voice.stopListening()
+        container.voice.stopSpeaking()
         super.onCleared()
     }
 

@@ -17,7 +17,7 @@ interface TaskDao {
     @Query("SELECT * FROM tasks WHERE id = :id")
     suspend fun getById(id: Long): TaskEntity?
 
-    @Query("SELECT * FROM tasks ORDER BY createdAt DESC LIMIT 100")
+    @Query("SELECT * FROM tasks ORDER BY createdAt DESC, id DESC LIMIT 100")
     fun observeRecent(): Flow<List<TaskEntity>>
 
     @Query("DELETE FROM tasks WHERE id = :id")
@@ -56,6 +56,9 @@ interface ApprovalDao {
     @Query("SELECT * FROM approval_records WHERE taskId = :taskId ORDER BY createdAt ASC")
     suspend fun getForTask(taskId: Long): List<ApprovalRecordEntity>
 
+    @Query("DELETE FROM approval_records WHERE taskId = :taskId")
+    suspend fun deleteForTask(taskId: Long)
+
     @Query("DELETE FROM approval_records")
     suspend fun deleteAll()
 }
@@ -68,7 +71,7 @@ interface LocalNoteDao {
     @Query("SELECT * FROM local_notes WHERE id = :id")
     suspend fun getById(id: Long): LocalNoteEntity?
 
-    @Query("SELECT * FROM local_notes ORDER BY createdAt DESC LIMIT 100")
+    @Query("SELECT * FROM local_notes ORDER BY createdAt DESC, id DESC LIMIT 100")
     fun observeRecent(): Flow<List<LocalNoteEntity>>
 
     @Query("DELETE FROM local_notes WHERE id = :id")

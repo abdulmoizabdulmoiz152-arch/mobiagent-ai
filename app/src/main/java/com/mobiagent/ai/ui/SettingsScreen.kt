@@ -43,6 +43,7 @@ fun SettingsScreen(viewModel: HomeViewModel, ui: AgentUiState) {
     var keyInput by remember { mutableStateOf("") }
     var modelInput by remember(ui.modelId) { mutableStateOf(ui.modelId) }
     var showDeleteAllConfirm by remember { mutableStateOf(false) }
+    var settingsLaunchError by remember { mutableStateOf<String?>(null) }
 
     Column(
         modifier = Modifier
@@ -52,6 +53,13 @@ fun SettingsScreen(viewModel: HomeViewModel, ui: AgentUiState) {
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text("Settings", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        ui.dataNotice?.let { notice ->
+            Text(
+                notice,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error
+            )
+        }
 
         // AI Provider
         Card(modifier = Modifier.fillMaxWidth()) {
@@ -102,8 +110,8 @@ fun SettingsScreen(viewModel: HomeViewModel, ui: AgentUiState) {
                     modifier = Modifier.fillMaxWidth()
                 )
                 TextButton(
-                    onClick = { viewModel.setModelId(modelInput) },
-                    enabled = modelInput.isNotBlank() && modelInput != ui.modelId
+                    onClick = { viewModel.setModelId(modelInput.trim()) },
+                    enabled = modelInput.trim().isNotBlank() && modelInput.trim() != ui.modelId
                 ) { Text("Save model") }
                 Text(
                     "Default: gemini-3.5-flash-lite. The key never appears in logs or source; it is stored encrypted in app-private storage. Like any client-side key, it can be extracted on a compromised device. Provider data terms: https://ai.google.dev/gemini-api/terms",
@@ -160,12 +168,24 @@ fun SettingsScreen(viewModel: HomeViewModel, ui: AgentUiState) {
                     style = MaterialTheme.typography.bodySmall
                 )
                 OutlinedButton(onClick = {
-                    val intent = Intent(
-                        AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                        Uri.parse("package:${context.packageName}")
-                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    context.startActivity(intent)
+                    try {
+                        val intent = Intent(
+                            AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:${context.packageName}")
+                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        context.startActivity(intent)
+                        settingsLaunchError = null
+                    } catch (e: Exception) {
+                        settingsLaunchError = "Could not open Android app settings. Open Settings manually from your app launcher."
+                    }
                 }) { Text("Open Android app settings") }
+                settingsLaunchError?.let { message ->
+                    Text(
+                        message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
             }
         }
 

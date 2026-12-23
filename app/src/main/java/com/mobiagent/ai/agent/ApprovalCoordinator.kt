@@ -31,13 +31,17 @@ class ApprovalCoordinator {
 
     suspend fun request(approval: PendingApproval): Boolean {
         val d = CompletableDeferred<Boolean>()
+        val previous = deferred
         deferred = d
         _pending.value = approval
+        previous?.complete(false)
         return try {
             d.await()
         } finally {
-            _pending.value = null
-            if (deferred === d) deferred = null
+            if (deferred === d) {
+                _pending.value = null
+                deferred = null
+            }
         }
     }
 

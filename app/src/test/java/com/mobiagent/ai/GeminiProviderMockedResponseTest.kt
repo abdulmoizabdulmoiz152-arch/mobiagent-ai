@@ -347,4 +347,55 @@ class GeminiProviderMockedResponseTest {
         assertFalse(message.contains(testKey))
         assertTrue(message.isNotBlank())
     }
+
+    @Test
+    fun validateKeyUnauthorized401ReturnsAuthFailure() = runBlocking {
+        val provider = GeminiProvider(
+            mockingClient(401, """{"error":{"code":401,"message":"Request had invalid authentication credentials.","status":"UNAUTHENTICATED"}}""")
+        )
+
+        val error = failure(provider.validateKey(testKey))
+
+        assertEquals(ProviderErrorCode.AUTH_FAILED, error.code)
+        assertTrue(error.message.contains("Authentication failed", ignoreCase = true))
+    }
+
+    @Test
+    fun generateTextForbidden403ReturnsAuthFailure() = runBlocking {
+        val provider = GeminiProvider(
+            mockingClient(403, """{"error":{"code":403,"message":"Permission denied","status":"PERMISSION_DENIED"}}""")
+        )
+
+        val error = failure(provider.generateText(testKey, modelId, "hello"))
+
+        assertEquals(ProviderErrorCode.AUTH_FAILED, error.code)
+        assertTrue(error.message.isNotBlank())
+    }
+
+    @Test
+    fun generateTextServerError500ReturnsReadableUnavailableMessage() = runBlocking {
+        val provider = GeminiProvider(mockingClient(500, "Internal Server Error"))
+
+        val error = failure(provider.generateText(testKey, modelId, "hello"))
+
+        assertEquals(ProviderErrorCode.UNKNOWN, error.code)
+        assertTrue(error.message.contains("temporarily unavailable", ignoreCase = true))
+    }
+
+    @Test
+    fun generateTextRejectsModelIdThatSanitizesToEmptyWithoutCallingNetwork() = runBlocking {
+        val calls = AtomicInteger(0)
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                calls.incrementAndGet()
+                chain.proceed(chain.request())
+            }
+            .build()
+        val provider = GeminiProvider(client)
+
+        val error = failure(provider.generateText(testKey, "!!!/...", "hello"))
+
+        assertEquals(ProviderErrorCode.INVALID_REQUEST, error.code)
+        assertEquals(0, calls.get())
+    }
 }

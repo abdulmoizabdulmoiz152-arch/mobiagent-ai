@@ -2,11 +2,14 @@ package com.mobiagent.ai.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import com.mobiagent.ai.agent.PendingApproval
@@ -27,7 +30,8 @@ fun ApprovalDialog(pending: PendingApproval, onConfirm: () -> Unit, onCancel: ()
                 Text(
                     pending.payloadSummary,
                     style = MaterialTheme.typography.bodySmall,
-                    fontFamily = FontFamily.Monospace
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier.verticalScroll(rememberScrollState())
                 )
                 Text(
                     "This is an external side effect. Confirm executes exactly this payload once. Cancel does nothing.",

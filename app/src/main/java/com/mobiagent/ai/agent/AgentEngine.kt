@@ -106,13 +106,41 @@ class AgentEngine(
                 is PlanParseResult.Valid -> parsed.plan
             }
 
+            if (!plan.clarifyingQuestion.isNullOrBlank()) {
+                val question = plan.clarifyingQuestion.orEmpty()
+                val existing = taskDao.getById(taskId)
+                val now = System.currentTimeMillis()
+                taskDao.update(
+                    TaskEntity(
+                        id = taskId,
+                        command = command,
+                        summary = "Clarification requested: ${question.take(120)}",
+                        status = TaskStatus.SUCCEEDED.name,
+                        riskLevel = plan.riskLevel.name,
+                        providerId = provider.providerId,
+                        modelId = modelId,
+                        outcome = "CLARIFICATION_REQUESTED",
+                        createdAt = existing?.createdAt ?: now,
+                        updatedAt = now,
+                        completedAt = now
+                    )
+                )
+                onReply(question)
+                return TaskStatus.SUCCEEDED
+            }
+
+            val effectivePlanRisk = plan.steps.fold(plan.riskLevel) { acc, step ->
+                val toolRisk = registry.get(step.toolId)?.descriptor?.risk ?: RiskLevel.R4_PROHIBITED_OR_HANDOFF
+                RiskLevel.maxOf(acc, RiskLevel.maxOf(step.riskLevel, toolRisk))
+            }
+
             taskDao.update(
                 TaskEntity(
                     id = taskId,
                     command = command,
                     summary = plan.userSummary.ifBlank { command },
                     status = TaskStatus.RUNNING.name,
-                    riskLevel = plan.riskLevel.name,
+                    riskLevel = effectivePlanRisk.name,
                     providerId = provider.providerId,
                     modelId = modelId,
                     outcome = "",
@@ -159,7 +187,12 @@ class AgentEngine(
                 val verdict = policy.evaluate(tool, step.arguments, step.riskLevel)
                 if (verdict is PolicyVerdict.Denied) {
                     failureNote = "Blocked by policy: ${verdict.reason}"
-                    updateStep(stepRowId, taskId, "FAILED", verdict.reason, "", ToolErrorCode.PROHIBITED_ACTION.name)
+                    val denialCode = if (verdict.reason.startsWith("Invalid arguments:")) {
+                        ToolErrorCode.INVALID_ARGUMENTS
+                    } else {
+                        ToolErrorCode.PROHIBITED_ACTION
+                    }
+                    updateStep(stepRowId, taskId, "FAILED", verdict.reason, "", denialCode.name)
                     failed = true
                     break
                 }
@@ -179,7 +212,7 @@ class AgentEngine(
                         payloadHash = hash
                     )
                     setTaskStatus(taskId, TaskStatus.AWAITING_APPROVAL)
-                    updateStep(stepRowId, taskId, "AWAITING_APPROVAL", "Waiting for your confirmation", "", null, running = true)
+                    updateStep(stepRowId, taskId, "AWAITING_APPROVAL", "Waiting for your confirmation", "", null)
 
                     val approved = approvals.request(pending)
                     db.approvalDao().insert(
@@ -198,7 +231,7 @@ class AgentEngine(
                         break
                     }
                     setTaskStatus(taskId, TaskStatus.RUNNING)
-                    updateStep(stepRowId, taskId, "RUNNING", "Approved — executing", "", null, running = true)
+                    updateStep(stepRowId, taskId, "RUNNING", "Approved — executing", "", null)
                 }
 
                 val toolResult: ToolResult = try {
@@ -268,6 +301,16 @@ class AgentEngine(
             }
             onReply("Stopped.")
             throw e
+        } catch (e: Exception) {
+            withContext(NonCancellable) {
+                try {
+                    finishTask(taskId, TaskStatus.FAILED, "INTERNAL_ERROR: ${e.javaClass.simpleName}")
+                } catch (_: Exception) {
+                    // The task record may be gone or storage unavailable; still surface a reply.
+                }
+            }
+            onReply("Something went wrong while handling that task (${e.javaClass.simpleName}). Please try again.")
+            return TaskStatus.FAILED
         }
     }
 
@@ -297,8 +340,7 @@ class AgentEngine(
         state: String,
         resultSummary: String,
         verification: String,
-        errorCode: String?,
-        running: Boolean = false
+        errorCode: String?
     ) {
         val dao = db.taskStepDao()
         val current = dao.getForTask(taskId).firstOrNull { it.id == rowId } ?: return

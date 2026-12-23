@@ -105,4 +105,18 @@ class TaskPlanValidatorTest {
         val result = TaskPlanValidator.parse("""{"taskId":"t1","userSummary":"x","responseLocale":"en-US","riskLevel":"R0_READ_ONLY","steps":[]}""", registry())
         assertTrue(result is PlanParseResult.Invalid)
     }
+
+    @Test
+    fun clarifyingQuestionPlanParses() {
+        val json = """
+            {"taskId":"t2","userSummary":"Need details","responseLocale":"en-US","riskLevel":"R0_READ_ONLY",
+             "clarifyingQuestion":"Which note should I create?",
+             "steps":[{"stepId":"s1","toolId":"speak_response","arguments":{"text":"Which note should I create?"},"riskLevel":"R0_READ_ONLY","userVisibleReason":"Ask user to clarify"}]}
+        """.trimIndent()
+        val result = TaskPlanValidator.parse(json, registry())
+        assertTrue(result is PlanParseResult.Valid)
+        val plan = (result as PlanParseResult.Valid).plan
+        assertEquals("Which note should I create?", plan.clarifyingQuestion)
+        assertEquals(1, plan.steps.size)
+    }
 }
