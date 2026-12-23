@@ -1,5 +1,6 @@
 package com.mobiagent.ai.providers
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
@@ -11,9 +12,10 @@ import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 
 /**
  * Gemini provider adapter using the stable v1beta generateContent REST surface.
@@ -46,20 +48,90 @@ class GeminiProvider(
 
     private val baseUrl = "https://generativelanguage.googleapis.com/v1beta"
 
-    private suspend fun execute(request: Request): Response {
-        val call = client.newCall(request)
-        return suspendCancellableCoroutine { cont ->
-            cont.invokeOnCancellation { call.cancel() }
-            call.enqueue(object : Callback {
+    /** Result of the HTTP exchange; the body is consumed on the OkHttp thread, never on Main. */
+    private sealed interface HttpOutcome {
+        data class Response(val code: Int, val body: String) : HttpOutcome
+        data class Failure(val error: IOException) : HttpOutcome
+        data class ProtocolError(val detail: String) : HttpOutcome
+    }
+
+    private suspend fun execute(request: Request): HttpOutcome =
+        suspendCancellableCoroutine { cont ->
+            val call = client.newCall(request)
+            cont.invokeOnCancellation { runCatching { call.cancel() } }
+            val callback = object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
-                    if (cont.isActive) cont.resumeWithException(e)
+                    if (cont.isActive) {
+                        try {
+                            cont.resume(HttpOutcome.Failure(e))
+                        } catch (_: IllegalStateException) {
+                            // The continuation was cancelled/completed concurrently; nothing to report.
+                        }
+                    }
                 }
 
                 override fun onResponse(call: Call, response: Response) {
-                    if (cont.isActive) cont.resume(response) else response.close()
+                    val outcome = try {
+                        response.use { resp ->
+                            HttpOutcome.Response(resp.code, resp.body?.string().orEmpty())
+                        }
+                    } catch (e: IOException) {
+                        HttpOutcome.Failure(e)
+                    } catch (e: Exception) {
+                        HttpOutcome.ProtocolError(e.javaClass.simpleName)
+                    }
+                    if (cont.isActive) {
+                        try {
+                            cont.resume(outcome)
+                        } catch (_: IllegalStateException) {
+                            // The continuation was cancelled/completed concurrently; nothing to report.
+                        }
+                    }
                 }
-            })
+            }
+            try {
+                call.enqueue(callback)
+            } catch (e: Exception) {
+                if (cont.isActive) {
+                    try {
+                        cont.resume(
+                            HttpOutcome.Failure(
+                                IOException("Could not start the request: ${e.javaClass.simpleName}")
+                            )
+                        )
+                    } catch (_: IllegalStateException) {
+                        // Already cancelled.
+                    }
+                }
+            }
         }
+
+    /**
+     * Gemini keys are printable ASCII. Rejecting whitespace/control/non-ASCII characters
+     * here gives a readable error before OkHttp header validation can throw.
+     */
+    private fun validateKeyCharacters(key: String): ProviderError? {
+        if (key.isEmpty()) {
+            return ProviderError(ProviderErrorCode.AUTH_FAILED, "API key is empty")
+        }
+        if (key.any { it.code !in 0x21..0x7e }) {
+            return ProviderError(
+                ProviderErrorCode.AUTH_FAILED,
+                "API key contains unsupported characters (spaces, line breaks, or non-ASCII characters). Paste the key again in Settings."
+            )
+        }
+        return null
+    }
+
+    private fun networkFailure(e: IOException): ProviderError {
+        val timedOut = e is SocketTimeoutException ||
+            (e is InterruptedIOException && e.message?.contains("timeout", ignoreCase = true) == true)
+        val message = if (timedOut) {
+            "Request timed out — check your connection and try again."
+        } else {
+            "Network unavailable — check your connection and try again."
+        }
+        return ProviderError(ProviderErrorCode.NETWORK_UNAVAILABLE, message)
     }
 
     /// Maps an HTTP failure response to a typed provider error. Visible for tests.
@@ -86,32 +158,48 @@ class GeminiProvider(
                 ProviderError(ProviderErrorCode.MODEL_NOT_FOUND, "Model not found: $safeMessage")
             code in 400..499 ->
                 ProviderError(ProviderErrorCode.INVALID_REQUEST, "Request rejected: $safeMessage")
+            code in 500..599 ->
+                ProviderError(ProviderErrorCode.UNKNOWN, "Gemini service is temporarily unavailable (HTTP $code). Please try again later.")
             else ->
                 ProviderError(ProviderErrorCode.UNKNOWN, "Provider error ($code): $safeMessage")
         }
     }
 
     override suspend fun validateKey(apiKey: String): ProviderResult<Unit> {
-        if (apiKey.isBlank()) {
-            return ProviderResult.Failure(ProviderError(ProviderErrorCode.AUTH_FAILED, "API key is empty"))
-        }
-        val request = Request.Builder()
-            .url("$baseUrl/models?pageSize=1")
-            .header("x-goog-api-key", apiKey)
-            .get()
-            .build()
+        val key = apiKey.trim()
+        validateKeyCharacters(key)?.let { return ProviderResult.Failure(it) }
         return try {
-            execute(request).use { resp ->
-                if (resp.isSuccessful) {
-                    ProviderResult.Success(Unit)
-                } else {
-                    ProviderResult.Failure(mapError(resp.code, resp.body?.string().orEmpty()))
-                }
+            val request = Request.Builder()
+                .url("$baseUrl/models?pageSize=1")
+                .header("x-goog-api-key", key)
+                .get()
+                .build()
+            when (val outcome = execute(request)) {
+                is HttpOutcome.Response ->
+                    if (outcome.code in 200..299) {
+                        ProviderResult.Success(Unit)
+                    } else {
+                        ProviderResult.Failure(mapError(outcome.code, outcome.body))
+                    }
+                is HttpOutcome.Failure ->
+                    ProviderResult.Failure(networkFailure(outcome.error))
+                is HttpOutcome.ProtocolError ->
+                    ProviderResult.Failure(
+                        ProviderError(
+                            ProviderErrorCode.UNKNOWN,
+                            "Could not read the provider response. Please try again."
+                        )
+                    )
             }
-        } catch (e: IOException) {
-            ProviderResult.Failure(ProviderError(ProviderErrorCode.NETWORK_UNAVAILABLE, "Network unavailable — check your connection and try again."))
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            ProviderResult.Failure(ProviderError(ProviderErrorCode.UNKNOWN, "Connection test failed: ${e.message?.take(120)}"))
+            ProviderResult.Failure(
+                ProviderError(
+                    ProviderErrorCode.UNKNOWN,
+                    "Connection test failed due to an unexpected error. Please try again."
+                )
+            )
         }
     }
 
@@ -121,34 +209,53 @@ class GeminiProvider(
         prompt: String,
         systemInstruction: String?
     ): ProviderResult<String> {
-        if (apiKey.isBlank()) {
-            return ProviderResult.Failure(ProviderError(ProviderErrorCode.AUTH_FAILED, "No API key configured"))
-        }
-        val model = modelId.ifBlank { defaultModelId }
-        val body = buildRequestBody(prompt, systemInstruction)
-        val request = Request.Builder()
-            .url("$baseUrl/models/${encodeModelPath(model)}:generateContent")
-            .header("x-goog-api-key", apiKey)
-            .post(body.toRequestBody(JSON_MEDIA_TYPE))
-            .build()
+        val key = apiKey.trim()
+        validateKeyCharacters(key)?.let { return ProviderResult.Failure(it) }
+        val model = modelId.trim().ifBlank { defaultModelId }
         return try {
-            execute(request).use { resp ->
-                val text = resp.body?.string().orEmpty()
-                if (resp.isSuccessful) {
-                    val parsed = parseGenerateContentResponse(text)
-                    if (parsed == null) {
-                        ProviderResult.Failure(ProviderError(ProviderErrorCode.UNKNOWN, "Provider returned an empty or blocked response"))
+            val body = buildRequestBody(prompt, systemInstruction)
+            val request = Request.Builder()
+                .url("$baseUrl/models/${encodeModelPath(model)}:generateContent")
+                .header("x-goog-api-key", key)
+                .post(body.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            when (val outcome = execute(request)) {
+                is HttpOutcome.Response -> {
+                    if (outcome.code in 200..299) {
+                        val parsed = parseGenerateContentResponse(outcome.body)
+                        if (parsed == null) {
+                            ProviderResult.Failure(
+                                ProviderError(
+                                    ProviderErrorCode.UNKNOWN,
+                                    "Provider returned an empty, blocked, or malformed response. Please try again."
+                                )
+                            )
+                        } else {
+                            ProviderResult.Success(parsed)
+                        }
                     } else {
-                        ProviderResult.Success(parsed)
+                        ProviderResult.Failure(mapError(outcome.code, outcome.body))
                     }
-                } else {
-                    ProviderResult.Failure(mapError(resp.code, text))
                 }
+                is HttpOutcome.Failure ->
+                    ProviderResult.Failure(networkFailure(outcome.error))
+                is HttpOutcome.ProtocolError ->
+                    ProviderResult.Failure(
+                        ProviderError(
+                            ProviderErrorCode.UNKNOWN,
+                            "Could not read the provider response. Please try again."
+                        )
+                    )
             }
-        } catch (e: IOException) {
-            ProviderResult.Failure(ProviderError(ProviderErrorCode.NETWORK_UNAVAILABLE, "Network unavailable — check your connection and try again."))
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            ProviderResult.Failure(ProviderError(ProviderErrorCode.UNKNOWN, "Request failed: ${e.message?.take(120)}"))
+            ProviderResult.Failure(
+                ProviderError(
+                    ProviderErrorCode.UNKNOWN,
+                    "Request failed due to an unexpected error. Please try again."
+                )
+            )
         }
     }
 

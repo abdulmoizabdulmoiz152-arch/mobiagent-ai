@@ -211,6 +211,14 @@ class AgentEngine(
                         message = "Step timed out after ${(step.timeoutMs ?: tool.descriptor.timeoutMs)} ms",
                         errorCode = ToolErrorCode.TASK_TIMEOUT
                     )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    ToolResult(
+                        success = false,
+                        message = "Step failed unexpectedly (${e.javaClass.simpleName})",
+                        errorCode = ToolErrorCode.INTERNAL_ERROR
+                    )
                 }
 
                 if (toolResult.success) {

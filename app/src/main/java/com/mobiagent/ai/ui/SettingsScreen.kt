@@ -73,8 +73,9 @@ fun SettingsScreen(viewModel: HomeViewModel, ui: AgentUiState) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Button(
                         onClick = {
-                            viewModel.saveApiKey(keyInput)
-                            keyInput = ""
+                            if (viewModel.saveApiKey(keyInput)) {
+                                keyInput = ""
+                            }
                         },
                         enabled = keyInput.isNotBlank()
                     ) { Text("Save key") }

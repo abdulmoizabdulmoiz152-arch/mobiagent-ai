@@ -51,16 +51,73 @@ No local Android Studio, SDK, or NDK is required for cloud builds.
 - DataStore preferences: dark theme (default), TTS toggle, response language (`en-US` / `ur-PK`), model ID
 - Push-to-talk speech recognition (runtime microphone permission requested only on demand, editable transcript) and Android TextToSpeech output with voice-availability fallback notice
 - Compose UI: Home, Tasks & History, Settings (provider, voice & language, permissions, privacy/data deletion, diagnostics)
-- Unit tests: policy/risk classification, task-plan validation, URI validation, provider response/error mapping, secret masking
+- Unit tests: policy/risk classification, task-plan validation, URI validation, provider response/error mapping, secret masking, plus mocked-response network regression tests
+
+## Runtime crash hardening (2026-12-23)
+
+Both reported triggers (`Settings → Test connection` and `Home → Send`) go through the same
+unguarded provider path. The previous build built the OkHttp request (including the
+`x-goog-api-key` header) outside any `try/catch`, and launched provider calls from
+`HomeViewModel` without an exception boundary. An invalid stored key value (newline,
+control, or non-ASCII character) makes OkHttp's `Request.Builder.header` throw
+`IllegalArgumentException` before the existing `try` block; that escaped the
+`viewModelScope` coroutine on the main thread and killed the process. The same unguarded
+path also allowed any other provider-side exception to close the app.
+
+Fixes applied:
+
+- `GeminiProvider`: key characters are validated before request construction; request
+  building, HTTP call setup, response reading/parsing, and error mapping are all inside
+  failure boundaries; `CancellationException` is rethrown, never swallowed; response body
+  is read on the OkHttp callback thread, not on Android Main; OkHttp callback resumption
+  is guarded against cancellation races; empty/malformed/unexpected JSON and HTTP
+  400/401/403/404/429/5xx map to readable in-app failures.
+- `HomeViewModel`: Test connection and Send have guarded coroutine boundaries with visible
+  error state/messages; key storage/read failures show readable messages; other
+  UI-state/preference/history coroutines are guarded with cancellation preserved;
+  raw exception messages are not echoed into UI (avoids accidental secret exposure).
+- `VoiceController`: TTS initialization, listener callbacks, STT listener creation,
+  transcript extraction, and engine calls are guarded so speech/TTS errors become
+  visible notices or text fallback, not process exits.
+- `AgentEngine`: unexpected tool exceptions become failed step results while task
+  cancellation still propagates.
+- `SettingsScreen`: Save button clearing behavior matches `saveApiKey` success only.
+
+Mocked-response regression tests in
+`app/src/test/java/com/mobiagent/ai/GeminiProviderMockedResponseTest.kt` cover:
+successful connection test, successful text generation and request format, invalid API
+key, model not found, quota/rate limit, server unavailable (503/500), network timeout,
+offline/unknown host, malformed JSON, empty JSON body, unexpected response structure,
+blocked prompt, invalid header characters, speech transcript submission failure,
+unexpected submission exception, cancellation propagation, and no-secret-leak error text.
+No real API key or network request is used by these tests.
+
+### Gemini REST endpoint check (2026-12-23)
+
+- Docs currently document `POST https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent`
+  with `x-goog-api-key` header; the provider still uses that exact surface and the model
+  ID `gemini-3.5-flash-lite` (confirmed listed as stable in current model docs).
+- Key check still uses the authenticated `GET /v1beta/models?pageSize=1` request.
+- The Interactions API is also documented as available, but there is no compatibility
+  reason to migrate in this fix; model ID and SDK/Gradle versions are unchanged.
 
 ## Known limitations / not yet done
 
 - Debug APK only; release signing is not configured.
-- No physical-device test pass has been recorded yet; on-device verification of microphone, speech recognition, TTS voices, live Gemini requests, and app handoffs is still required.
+- On-device verification of the new crash-hardening build (microphone, speech recognition,
+  TTS voices, live Gemini requests, and app handoffs) is still required. The earlier
+  build's Android crash stack trace was not retrievable from this environment because it
+  has no ADB/root/logcat access to another app UID; the crash path above was identified
+  from the shipped source and reproduced in mocked regression tests.
 - No instrumentation tests yet.
-- Not implemented (P1+): OpenRouter and Groq adapters, provider fallback UI, Gemini Live realtime voice, MediaProjection screen context, Accessibility-based automation, calendar/email compose integrations, usage/quota dashboards.
-- The Gemini Interactions API is documented as the recommended surface for new projects; this slice uses the still-supported `v1beta` `generateContent` endpoint and a user-configurable model ID.
-- Client-side BYOK keys are encrypted at rest, but can still be extracted on a compromised device while in use.
+- Not implemented (P1+): OpenRouter and Groq adapters, provider fallback UI, Gemini Live
+  realtime voice, MediaProjection screen context, Accessibility-based automation,
+  calendar/email compose integrations, usage/quota dashboards.
+- The Gemini Interactions API is documented as the recommended surface for new projects;
+  this slice uses the still-supported `v1beta` `generateContent` endpoint and a
+  user-configurable model ID.
+- Client-side BYOK keys are encrypted at rest, but can still be extracted on a
+  compromised device while in use.
 
 ## Install / test on an Android 12+ device
 

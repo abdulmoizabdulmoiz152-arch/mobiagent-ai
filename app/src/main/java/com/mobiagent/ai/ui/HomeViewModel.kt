@@ -9,6 +9,7 @@ import com.mobiagent.ai.agent.PendingApproval
 import com.mobiagent.ai.data.TaskEntity
 import com.mobiagent.ai.data.TaskStepEntity
 import com.mobiagent.ai.providers.ProviderResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -52,6 +53,27 @@ data class AgentUiState(
     val sttAvailable: Boolean = true
 )
 
+/**
+ * Runs a suspending operation and converts ordinary failures into [Result.failure],
+ * while letting coroutine cancellation propagate unchanged.
+ */
+internal suspend fun <T> runCancellableCatching(block: suspend () -> T): Result<T> = try {
+    Result.success(block())
+} catch (e: CancellationException) {
+    throw e
+} catch (e: Exception) {
+    Result.failure(e)
+}
+
+internal fun readableFailure(error: Throwable): String = when (error) {
+    is java.net.SocketTimeoutException,
+    is java.io.InterruptedIOException -> "Request timed out — check your connection and try again."
+    is java.net.UnknownHostException,
+    is java.net.ConnectException,
+    is java.net.NoRouteToHostException -> "Network unavailable — check your connection and try again."
+    else -> "Unexpected error (${error.javaClass.simpleName}). Please try again."
+}
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class HomeViewModel(app: Application) : AndroidViewModel(app) {
     private val container: AppContainer =
@@ -59,7 +81,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _uiState = MutableStateFlow(
         AgentUiState(
-            hasApiKey = container.secretStore.has(KEY_NAME),
+            hasApiKey = runCatching { container.secretStore.has(KEY_NAME) }.getOrDefault(false),
             toolIds = container.registry.all().map { it.descriptor.id },
             sttAvailable = container.voice.sttAvailable
         )
@@ -88,8 +110,27 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     private var activeTaskJob: Job? = null
     private var nextMessageId = 1L
 
-    init {
+    /**
+     * Launches a background UI-state coroutine whose unexpected failure must be shown
+     * in-app rather than crashing the main looper. Cancellation is always propagated.
+     */
+    private fun launchSafely(
+        onError: ((Throwable) -> Unit)? = null,
+        block: suspend () -> Unit
+    ) {
         viewModelScope.launch {
+            try {
+                block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                onError?.invoke(e)
+            }
+        }
+    }
+
+    init {
+        launchSafely {
             container.prefsStore.prefs.collect { prefs ->
                 _uiState.update {
                     it.copy(
@@ -101,14 +142,14 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
-        viewModelScope.launch {
+        launchSafely {
             container.voice.transcript.collect { text ->
                 if (text.isNotBlank()) {
                     _uiState.update { it.copy(draftCommand = text) }
                 }
             }
         }
-        viewModelScope.launch {
+        launchSafely {
             container.voice.isListening.collect { listening ->
                 _uiState.update {
                     it.copy(
@@ -123,17 +164,17 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
-        viewModelScope.launch {
+        launchSafely {
             container.voice.speaking.collect { speaking ->
                 _uiState.update { it.copy(isSpeaking = speaking) }
             }
         }
-        viewModelScope.launch {
+        launchSafely {
             container.voice.voiceNotice.collect { notice ->
                 _uiState.update { it.copy(voiceNotice = notice) }
             }
         }
-        viewModelScope.launch {
+        launchSafely {
             container.approvals.pending.collect { pending ->
                 _uiState.update { it.copy(pendingApproval = pending) }
             }
@@ -163,21 +204,40 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         _uiState.update { it.copy(draftCommand = text) }
     }
 
-    fun saveApiKey(input: String) {
+    fun saveApiKey(input: String): Boolean {
         val key = input.trim()
-        if (key.isEmpty()) return
-        container.secretStore.save(KEY_NAME, key)
-        _uiState.update {
-            it.copy(
-                hasApiKey = true,
-                connectionResult = null,
-                statusLine = if (it.assistantOn) "READY — type or speak a command" else "Gemini key saved (encrypted)"
-            )
+        if (key.isEmpty()) return false
+        if (key.any { it.code !in 0x21..0x7e }) {
+            _uiState.update {
+                it.copy(connectionResult = "API key contains unsupported characters (spaces, line breaks, or non-ASCII characters). Paste the key again.")
+            }
+            return false
+        }
+        return try {
+            container.secretStore.save(KEY_NAME, key)
+            _uiState.update {
+                it.copy(
+                    hasApiKey = true,
+                    connectionResult = null,
+                    statusLine = if (it.assistantOn) "READY — type or speak a command" else "Gemini key saved (encrypted)"
+                )
+            }
+            true
+        } catch (e: Exception) {
+            _uiState.update {
+                it.copy(connectionResult = "Could not save the API key securely on this device. Please try again.")
+            }
+            false
         }
     }
 
     fun deleteApiKey() {
-        container.secretStore.delete(KEY_NAME)
+        try {
+            container.secretStore.delete(KEY_NAME)
+        } catch (e: Exception) {
+            _uiState.update { it.copy(connectionResult = "Could not delete the stored API key. Please try again.") }
+            return
+        }
         _uiState.update {
             it.copy(
                 hasApiKey = false,
@@ -188,19 +248,34 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun testConnection() {
-        val key = container.secretStore.load(KEY_NAME)?.reveal()
+        val key = try {
+            container.secretStore.load(KEY_NAME)?.reveal()
+        } catch (e: Exception) {
+            _uiState.update { it.copy(connectionResult = "Could not read the saved API key. Save it again in Settings.") }
+            return
+        }
         if (key.isNullOrBlank()) {
             _uiState.update { it.copy(connectionResult = "No API key saved.") }
             return
         }
         viewModelScope.launch {
             _uiState.update { it.copy(testing = true, connectionResult = "Testing connection…") }
-            val result = container.provider.validateKey(key)
-            val message = when (result) {
-                is ProviderResult.Success -> "Connection OK — Gemini accepted the key."
-                is ProviderResult.Failure -> "Failed (${result.error.code}): ${result.error.message}"
+            try {
+                val outcome = runCancellableCatching { container.provider.validateKey(key) }
+                val message = outcome.fold(
+                    onSuccess = { result ->
+                        when (result) {
+                            is ProviderResult.Success -> "Connection OK — Gemini accepted the key."
+                            is ProviderResult.Failure -> "Failed (${result.error.code}): ${result.error.message}"
+                        }
+                    },
+                    onFailure = { error -> "Connection test failed: ${readableFailure(error)}" }
+                )
+                _uiState.update { it.copy(testing = false, connectionResult = message) }
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(testing = false, connectionResult = null) }
+                throw e
             }
-            _uiState.update { it.copy(testing = false, connectionResult = message) }
         }
     }
 
@@ -211,7 +286,21 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
             _uiState.update { it.copy(statusLine = "Turn Assistant ON to send a command.") }
             return
         }
-        val key = container.secretStore.load(KEY_NAME)?.reveal()
+        val key = try {
+            container.secretStore.load(KEY_NAME)?.reveal()
+        } catch (e: Exception) {
+            _uiState.update {
+                it.copy(
+                    statusLine = "Could not read the saved API key. Save it again in Settings.",
+                    messages = it.messages + ChatMessage(
+                        id = nextMessageId++,
+                        fromUser = false,
+                        text = "Could not read the saved API key securely. Open Settings and save it again."
+                    )
+                )
+            }
+            return
+        }
         if (key.isNullOrBlank()) {
             _uiState.update {
                 it.copy(
@@ -237,21 +326,35 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         }
         activeTaskJob = viewModelScope.launch {
             try {
-                container.engine.executeCommand(
-                    command = text,
-                    provider = container.provider,
-                    apiKey = key,
-                    modelId = model,
-                    localeTag = locale,
-                    onReply = { reply ->
-                        _uiState.update {
-                            it.copy(messages = it.messages + ChatMessage(id = nextMessageId++, fromUser = false, text = reply))
+                val outcome = runCancellableCatching {
+                    container.engine.executeCommand(
+                        command = text,
+                        provider = container.provider,
+                        apiKey = key,
+                        modelId = model,
+                        localeTag = locale,
+                        onReply = { reply ->
+                            _uiState.update {
+                                it.copy(messages = it.messages + ChatMessage(id = nextMessageId++, fromUser = false, text = reply))
+                            }
+                            if (_uiState.value.ttsEnabled && _uiState.value.assistantOn) {
+                                container.voice.speak(reply, locale)
+                            }
                         }
-                        if (_uiState.value.ttsEnabled && _uiState.value.assistantOn) {
-                            container.voice.speak(reply, locale)
-                        }
+                    )
+                }
+                outcome.onFailure { error ->
+                    val errorText = "Something went wrong while handling that command: ${readableFailure(error)}"
+                    _uiState.update {
+                        it.copy(
+                            messages = it.messages + ChatMessage(
+                                id = nextMessageId++,
+                                fromUser = false,
+                                text = errorText
+                            )
+                        )
                     }
-                )
+                }
             } finally {
                 _uiState.update {
                     if (it.assistantOn) {
@@ -318,19 +421,19 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setTtsEnabled(enabled: Boolean) {
-        viewModelScope.launch { container.prefsStore.setTtsEnabled(enabled) }
+        launchSafely { container.prefsStore.setTtsEnabled(enabled) }
     }
 
     fun setDarkTheme(enabled: Boolean) {
-        viewModelScope.launch { container.prefsStore.setDarkTheme(enabled) }
+        launchSafely { container.prefsStore.setDarkTheme(enabled) }
     }
 
     fun setLanguage(tag: String) {
-        viewModelScope.launch { container.prefsStore.setLanguageTag(tag) }
+        launchSafely { container.prefsStore.setLanguageTag(tag) }
     }
 
     fun setModelId(modelId: String) {
-        viewModelScope.launch { container.prefsStore.setModelId(modelId) }
+        launchSafely { container.prefsStore.setModelId(modelId) }
     }
 
     fun selectTask(taskId: Long?) {
@@ -338,7 +441,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun deleteTask(taskId: Long) {
-        viewModelScope.launch {
+        launchSafely {
             container.db.taskStepDao().deleteForTask(taskId)
             container.db.taskDao().deleteById(taskId)
             if (selectedTaskId.value == taskId) selectedTaskId.value = null
@@ -350,7 +453,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun clearHistory() {
-        viewModelScope.launch {
+        launchSafely {
             container.db.approvalDao().deleteAll()
             container.db.taskStepDao().deleteAll()
             container.db.taskDao().deleteAll()
@@ -364,7 +467,13 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         container.approvals.cancelPending()
         container.voice.cancelListening()
         container.voice.stopSpeaking()
-        viewModelScope.launch {
+        launchSafely(
+            onError = {
+                _uiState.update {
+                    it.copy(statusLine = "Could not clear all local data. Please try again.")
+                }
+            }
+        ) {
             withContext(Dispatchers.IO) {
                 container.db.clearAllTables()
             }
