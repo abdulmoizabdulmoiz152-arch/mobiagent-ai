@@ -3,16 +3,24 @@ package com.mobiagent.ai
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import com.mobiagent.ai.ui.HomeScreen
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import com.mobiagent.ai.ui.AppRoot
+import com.mobiagent.ai.ui.HomeViewModel
+import com.mobiagent.ai.ui.theme.MobiAgentTheme
 
 class MainActivity : ComponentActivity() {
+    private val viewModel: HomeViewModel by viewModels()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         setContent {
-            MaterialTheme {
-                Surface { HomeScreen() }
+            val ui by viewModel.uiState.collectAsState()
+            MobiAgentTheme(darkTheme = ui.darkTheme) {
+                AppRoot(viewModel)
             }
         }
     }

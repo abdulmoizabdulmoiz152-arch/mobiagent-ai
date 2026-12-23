@@ -1,0 +1,268 @@
+package com.mobiagent.ai.voice
+
+import android.content.Context
+import android.content.Intent
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import java.util.Locale
+
+/**
+ * Platform STT/TTS hooks (docs/04):
+ * - SpeechRecognizer for push-to-talk with partial transcripts.
+ * - Android TextToSpeech with per-language capability checks and clear fallback notice.
+ * All calls are marshalled to the main looper.
+ */
+class VoiceController(private val context: Context) {
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private val _isListening = MutableStateFlow(false)
+    val isListening: StateFlow<Boolean> = _isListening
+
+    private val _transcript = MutableStateFlow("")
+    val transcript: StateFlow<String> = _transcript
+
+    private val _speaking = MutableStateFlow(false)
+    val speaking: StateFlow<Boolean> = _speaking
+
+    private val _voiceNotice = MutableStateFlow<String?>(null)
+    val voiceNotice: StateFlow<String?> = _voiceNotice
+
+    val sttAvailable: Boolean
+        get() = runCatching { SpeechRecognizer.isRecognitionAvailable(context) }.getOrDefault(false)
+
+    private var recognizer: SpeechRecognizer? = null
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+    private var pendingSpeech: Triple<String, String, (() -> Unit)?>? = null
+    private var utteranceDone: (() -> Unit)? = null
+    private var shutdown = false
+
+    private val utteranceId = "mobiagent_tts_utterance"
+
+    init {
+        tts = TextToSpeech(context.applicationContext) { status ->
+            onMain {
+                if (shutdown) return@onMain
+                if (status == TextToSpeech.SUCCESS) {
+                    ttsReady = true
+                    tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                        override fun onStart(id: String?) {
+                            onMain { _speaking.value = true }
+                        }
+
+                        override fun onDone(id: String?) {
+                            onMain {
+                                _speaking.value = false
+                                val done = utteranceDone
+                                utteranceDone = null
+                                done?.invoke()
+                            }
+                        }
+
+                        @Deprecated("Deprecated in Java")
+                        override fun onError(id: String?) {
+                            onMain {
+                                _speaking.value = false
+                                _voiceNotice.value = "Voice playback failed; response is shown as text."
+                            }
+                        }
+
+                        override fun onError(id: String?, errorCode: Int) {
+                            onMain {
+                                _speaking.value = false
+                                _voiceNotice.value = "Voice playback failed ($errorCode); response is shown as text."
+                            }
+                        }
+                    })
+                    pendingSpeech?.let { (text, tag, done) ->
+                        pendingSpeech = null
+                        doSpeak(text, tag, done)
+                    }
+                } else {
+                    _voiceNotice.value = "Voice output unavailable on this device — responses are shown as text."
+                }
+            }
+        }
+    }
+
+    private fun onMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) block() else mainHandler.post(block)
+    }
+
+    fun startListening(languageTag: String) {
+        onMain {
+            if (!sttAvailable) {
+                _voiceNotice.value = "Speech recognition is not available on this device — use text input."
+                return@onMain
+            }
+            if (recognizer == null) {
+                recognizer = SpeechRecognizer.createSpeechRecognizer(context).also { rec ->
+                    rec.setRecognitionListener(object : RecognitionListener {
+                        override fun onReadyForSpeech(params: Bundle?) {
+                            _isListening.value = true
+                            _transcript.value = ""
+                            _voiceNotice.value = null
+                        }
+
+                        override fun onBeginningOfSpeech() {}
+                        override fun onRmsChanged(rmsdB: Float) {}
+                        override fun onBufferReceived(buffer: ByteArray?) {}
+                        override fun onEndOfSpeech() {
+                            _isListening.value = false
+                        }
+
+                        override fun onError(error: Int) {
+                            _isListening.value = false
+                            _voiceNotice.value = when (error) {
+                                SpeechRecognizer.ERROR_AUDIO -> "Audio recording error — try again."
+                                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is required for voice input."
+                                SpeechRecognizer.ERROR_NETWORK,
+                                SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Speech recognition needs a network connection."
+                                SpeechRecognizer.ERROR_NO_MATCH -> "No speech recognized — try again or type your command."
+                                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Speech recognizer is busy — try again."
+                                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected — tap Push to talk and try again."
+                                else -> "Speech recognition error ($error). You can type your command instead."
+                            }
+                        }
+
+                        override fun onResults(results: Bundle?) {
+                            _isListening.value = false
+                            val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                            if (!text.isNullOrBlank()) _transcript.value = text
+                        }
+
+                        override fun onPartialResults(partialResults: Bundle?) {
+                            val text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                            if (!text.isNullOrBlank()) _transcript.value = text
+                        }
+
+                        override fun onEvent(eventType: Int, params: Bundle?) {}
+                    })
+                }
+            }
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak your command")
+            }
+            try {
+                recognizer?.startListening(intent)
+                _isListening.value = true
+                _transcript.value = ""
+            } catch (e: Exception) {
+                _isListening.value = false
+                _voiceNotice.value = "Could not start speech recognition — use text input."
+            }
+        }
+    }
+
+    fun stopListening() {
+        onMain {
+            runCatching { recognizer?.stopListening() }
+            _isListening.value = false
+        }
+    }
+
+    fun cancelListening() {
+        onMain {
+            runCatching { recognizer?.cancel() }
+            _isListening.value = false
+        }
+    }
+
+    fun speak(text: String, languageTag: String, onDone: (() -> Unit)? = null) {
+        if (text.isBlank()) {
+            onDone?.invoke()
+            return
+        }
+        onMain {
+            if (!ttsReady) {
+                pendingSpeech = Triple(text, languageTag, onDone)
+                _voiceNotice.value = "Preparing voice output…"
+                return@onMain
+            }
+            doSpeak(text, languageTag, onDone)
+        }
+    }
+
+    private fun doSpeak(text: String, languageTag: String, onDone: (() -> Unit)?) {
+        val engine = tts ?: return
+        val requested = Locale.forLanguageTag(languageTag)
+        val langResult = try {
+            engine.setLanguage(requested)
+        } catch (e: Exception) {
+            TextToSpeech.LANG_NOT_SUPPORTED
+        }
+        if (langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
+            val fallback = loadEnglishVoice(engine)
+            if (!fallback) {
+                _voiceNotice.value = "No usable voice on this device — responses are shown as text."
+                _speaking.value = false
+                onDone?.invoke()
+                return
+            }
+            _voiceNotice.value = "Voice for ${requested.displayLanguage} is not available; using the device's English voice. Text is shown in the requested language."
+        } else {
+            _voiceNotice.value = null
+        }
+        utteranceDone = onDone
+        _speaking.value = true
+        val params = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f) }
+        val result = engine.speak(text.take(4000), TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+        if (result != TextToSpeech.SUCCESS) {
+            _speaking.value = false
+            _voiceNotice.value = "Voice output could not start — response is shown as text."
+            val done = utteranceDone
+            utteranceDone = null
+            done?.invoke()
+        }
+    }
+
+    private fun loadEnglishVoice(engine: TextToSpeech): Boolean {
+        val candidates = listOf(Locale.US, Locale.UK, Locale.ENGLISH)
+        for (locale in candidates) {
+            val r = try {
+                engine.setLanguage(locale)
+            } catch (e: Exception) {
+                TextToSpeech.LANG_NOT_SUPPORTED
+            }
+            if (r != TextToSpeech.LANG_MISSING_DATA && r != TextToSpeech.LANG_NOT_SUPPORTED) return true
+        }
+        return false
+    }
+
+    fun stopSpeaking() {
+        onMain {
+            runCatching { tts?.stop() }
+            _speaking.value = false
+            pendingSpeech = null
+            val done = utteranceDone
+            utteranceDone = null
+            done?.invoke()
+        }
+    }
+
+    fun shutdown() {
+        onMain {
+            shutdown = true
+            runCatching { recognizer?.destroy() }
+            recognizer = null
+            runCatching { tts?.stop() }
+            runCatching { tts?.shutdown() }
+            tts = null
+            ttsReady = false
+            _isListening.value = false
+            _speaking.value = false
+        }
+    }
+}

@@ -3,94 +3,264 @@ package com.mobiagent.ai.ui
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.viewmodel.compose.viewModel
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 
 @Composable
-fun HomeScreen(viewModel: HomeViewModel = viewModel()) {
-    val assistantOn by viewModel.assistantOn.collectAsState()
-    val status by viewModel.status.collectAsState()
-    val apiKeySet by viewModel.apiKeySet.collectAsState()
-    val taskProgress by viewModel.taskProgress.collectAsState()
+fun HomeScreen(
+    viewModel: HomeViewModel,
+    ui: AgentUiState,
+    onOpenSettings: () -> Unit,
+    onOpenTasks: () -> Unit
+) {
+    val tasks by viewModel.tasks.collectAsState()
+    val steps by viewModel.latestSteps.collectAsState()
+    val context = LocalContext.current
 
-    var command by remember { mutableStateOf("") }
-    var showKeyDialog by remember { mutableStateOf(false) }
-    var keyInput by remember { mutableStateOf("") }
-    var showApproval by remember { mutableStateOf(false) }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) viewModel.startListening() else viewModel.onMicDenied()
+    }
+
+    val onMicClick: () -> Unit = {
+        if (ui.isListening) {
+            viewModel.stopListening()
+        } else if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            viewModel.startListening()
+        } else {
+            permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
 
     Column(
-        modifier = Modifier.fillMaxSize().padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text("MobiAgent AI", style = MaterialTheme.typography.headlineMedium)
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Assistant: ${if (assistantOn) "ON" else "OFF"}  ")
-            Switch(checked = assistantOn, onCheckedChange = viewModel::toggleAssistant)
+        // Header
+        Column {
+            Text("MobiAgent AI", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            Text(
+                "Google Gemini · ${ui.modelId}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
-        Text(status)
-        Text("Gemini key: ${if (apiKeySet) "configured (encrypted)" else "not set"}")
+
+        // Assistant ON/OFF + status
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            if (ui.assistantOn) "Assistant ON" else "Assistant OFF",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(ui.statusLine, style = MaterialTheme.typography.bodySmall)
+                    }
+                    Switch(checked = ui.assistantOn, onCheckedChange = viewModel::toggleAssistant)
+                }
+                if (ui.thinking) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Planning and executing…", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+        }
+
+        if (!ui.hasApiKey) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        "Setup needed",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer
+                    )
+                    Text(
+                        "Add a Gemini API key in Settings to send commands. Microphone and text controls remain available.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer
+                    )
+                    TextButton(onClick = onOpenSettings) { Text("Open Settings") }
+                }
+            }
+        }
+
+        // Active / latest task card
+        val latest = tasks.firstOrNull()
+        if (latest != null) {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "Latest task",
+                            style = MaterialTheme.typography.labelLarge,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            latest.status,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = statusColor(latest.status)
+                        )
+                    }
+                    Text(
+                        latest.summary.ifBlank { latest.command },
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        "Risk ${latest.riskLevel} · ${latest.providerId}/${latest.modelId}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (latest.outcome.isNotBlank()) {
+                        Text("Outcome: ${latest.outcome}", style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (steps.isNotEmpty()) {
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                        steps.forEach { step -> StepRow(step) }
+                    }
+                    TextButton(onClick = onOpenTasks) { Text("View all tasks") }
+                }
+            }
+        }
+
+        // Quick action chips (prefill the command field)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { showKeyDialog = true }) { Text(if (apiKeySet) "Replace key" else "Set Gemini key") }
-            if (apiKeySet) Button(onClick = { viewModel.testConnection { /* result handled in status */ } }) { Text("Test connection") }
+            AssistChip(
+                onClick = { viewModel.onCommandChange("Search the web for ") },
+                label = { Text("Search") }
+            )
+            AssistChip(
+                onClick = { viewModel.onCommandChange("Open app ") },
+                label = { Text("Open app") }
+            )
+            AssistChip(
+                onClick = { viewModel.onCommandChange("Create a local note: ") },
+                label = { Text("New note") }
+            )
         }
+
+        // Conversation
+        if (ui.messages.isEmpty()) {
+            Text(
+                if (ui.assistantOn) "Type a command below or tap Push to talk." else "Turn Assistant ON to begin. Voice requires microphone permission; text mode never does.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        ui.messages.forEach { message ->
+            MessageBubble(message = message, onSpeak = { viewModel.speakMessage(message.text) })
+        }
+
+        if (ui.isSpeaking) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Speaking…", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                TextButton(onClick = viewModel::stopSpeaking) { Text("Stop speaking") }
+            }
+        }
+
+        // Input area
         OutlinedTextField(
-            value = command,
-            onValueChange = { command = it },
-            label = { Text("Type a command") },
-            modifier = Modifier.fillMaxWidth()
+            value = ui.draftCommand,
+            onValueChange = viewModel::onCommandChange,
+            label = { Text(if (ui.isListening) "Listening — transcript (editable)" else "Type a command or edit transcript") },
+            modifier = Modifier.fillMaxWidth(),
+            minLines = 2,
+            enabled = !ui.thinking
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = {
-                viewModel.submitCommand(command)
-                command = ""
-            }) { Text("Send") }
-            Button(onClick = { showApproval = true }) { Text("Approval gate demo") }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Button(
+                onClick = viewModel::submitCommand,
+                enabled = ui.assistantOn && !ui.thinking && ui.draftCommand.isNotBlank()
+            ) { Text(if (ui.thinking) "Working…" else "Send") }
+            OutlinedButton(onClick = onMicClick, enabled = ui.assistantOn && !ui.thinking) {
+                Text(if (ui.isListening) "⏹ Stop mic" else "🎤 Push to talk")
+            }
+            if (ui.thinking || ui.isSpeaking || ui.isListening) {
+                TextButton(onClick = viewModel::stopTask) { Text("Stop") }
+            }
         }
-        if (taskProgress.isNotBlank()) Text(taskProgress, style = MaterialTheme.typography.bodySmall)
-        Text("P0 vertical slice: ON/OFF, text command, Gemini key (encrypted), tool registry, policy gate, Room task log, STT/TTS hooks pending device test.", style = MaterialTheme.typography.bodySmall)
-    }
 
-    if (showKeyDialog) {
-        AlertDialog(
-            onDismissRequest = { showKeyDialog = false },
-            title = { Text("Gemini API key") },
-            text = { OutlinedTextField(value = keyInput, onValueChange = { keyInput = it }, label = { Text("API key") }) },
-            confirmButton = {
-                TextButton(onClick = {
-                    viewModel.saveApiKey(keyInput)
-                    keyInput = ""
-                    showKeyDialog = false
-                }) { Text("Save") }
-            },
-            dismissButton = { TextButton(onClick = { showKeyDialog = false }) { Text("Cancel") } }
-        )
+        ui.voiceNotice?.let { notice ->
+            Text(
+                notice,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.tertiary
+            )
+        }
+        Spacer(Modifier.height(24.dp))
     }
+}
 
-    if (showApproval) {
-        AlertDialog(
-            onDismissRequest = { showApproval = false },
-            title = { Text("Approval required") },
-            text = { Text("This is the policy/approval gate. High-risk actions require explicit confirmation before execution.") },
-            confirmButton = { TextButton(onClick = { showApproval = false }) { Text("Approve") } },
-            dismissButton = { TextButton(onClick = { showApproval = false }) { Text("Deny") } }
-        )
+@Composable
+private fun MessageBubble(message: ChatMessage, onSpeak: () -> Unit) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = if (message.fromUser) Alignment.End else Alignment.Start
+    ) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = if (message.fromUser) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+            modifier = Modifier.fillMaxWidth(0.9f)
+        ) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    if (message.fromUser) "You" else "MobiAgent",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    message.text,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (message.fromUser) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (!message.fromUser) {
+                    TextButton(onClick = onSpeak) { Text("Speak") }
+                }
+            }
+        }
     }
 }
