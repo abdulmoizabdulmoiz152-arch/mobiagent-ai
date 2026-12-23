@@ -5,7 +5,7 @@ This is a ready-to-build Android project scaffold (single-module MVP) following 
 ## Requirements
 - JDK 17
 - Android Studio (or command-line Android SDK) with:
-  - Android SDK Platform 34 (minSdk 31, targetSdk 34)
+  - Android SDK Platform 35 (minSdk 31, targetSdk 35)
   - Android build-tools + platform-tools (adb)
 - Gradle 8.7+ (wrapper included via settings)
 
