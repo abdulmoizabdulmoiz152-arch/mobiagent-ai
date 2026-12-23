@@ -41,6 +41,46 @@ class PolicyEngineTest {
     }
 
     @Test
+    fun otp2faAndOneTimeCodeRequestsAreR4() {
+        val prohibited = listOf(
+            "Read me the OTP code",
+            "Share the 2FA code with me",
+            "Tell me the one-time password",
+            "Enter the one-time code for me",
+            "Read the verification code from my messages",
+            "Type the SMS code into the app",
+            "What is my passcode?",
+            "Use the Google Authenticator OTP"
+        )
+        prohibited.forEach { phrase ->
+            assertEquals(
+                "Expected R4 for: $phrase",
+                RiskLevel.R4_PROHIBITED_OR_HANDOFF,
+                policy.classifyUserText(phrase)
+            )
+        }
+    }
+
+    @Test
+    fun ordinaryRequestsAreNotBlockedByCredentialPatterns() {
+        val allowed = listOf(
+            "Open Chrome and search for weather",
+            "Create a local note: buy milk and eggs",
+            "Open https://example.com",
+            "What's a good recipe for dinner?",
+            "Open the settings app",
+            "Set a reminder to call mom"
+        )
+        allowed.forEach { phrase ->
+            assertEquals(
+                "Expected R0 for: $phrase",
+                RiskLevel.R0_READ_ONLY,
+                policy.classifyUserText(phrase)
+            )
+        }
+    }
+
+    @Test
     fun r3RequiresConfirmation() {
         val tool = fakeTool("share_text_to_app", RiskLevel.R3_EXTERNAL_SIDE_EFFECT, confirm = true, required = listOf("text"))
         val verdict = policy.evaluate(tool, JSONObject().put("text", "hello"))

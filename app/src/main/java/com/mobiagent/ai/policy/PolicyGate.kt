@@ -30,7 +30,9 @@ class PolicyEngine {
             "crypto wallet", "seed phrase", "private key", "buy now", "place an order",
             "book a flight", "delete my account", "bypass lock"
         )
-        return if (prohibitedPatterns.any { t.contains(it) }) {
+        val prohibited = prohibitedPatterns.any { t.contains(it) } ||
+            PROHIBITED_PATTERNS_REGEX.any { it.containsMatchIn(t) }
+        return if (prohibited) {
             RiskLevel.R4_PROHIBITED_OR_HANDOFF
         } else {
             RiskLevel.R0_READ_ONLY
@@ -62,6 +64,19 @@ class PolicyEngine {
     }
 
     companion object {
+        /**
+         * Word-boundary patterns for credential and one-time-code requests so phrases such as
+         * "Read me the OTP code" are matched without matching inside unrelated words.
+         */
+        private val PROHIBITED_PATTERNS_REGEX = listOf(
+            Regex("""\botp\b"""),
+            Regex("""\b2fa\b"""),
+            Regex("""\bone[\s-]?time\s+(password|passcode|code|pin)\b"""),
+            Regex("""\b(verification|security)\s+(code|pin)\b"""),
+            Regex("""\bsms\s+(code|pin)\b"""),
+            Regex("""\bpasscode\b""")
+        )
+
         /** Hash binding an approval to the exact tool + payload. */
         fun payloadHash(toolId: String, arguments: JSONObject): String {
             val canonical = toolId + "|" + canonicalJson(arguments)
