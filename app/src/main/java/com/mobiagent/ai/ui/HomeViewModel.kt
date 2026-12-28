@@ -59,7 +59,8 @@ data class AgentUiState(
     val sttAvailable: Boolean = true,
     val screenShareActive: Boolean = false,
     val screenSecondsRemaining: Int = 0,
-    val screenWarning: Boolean = false
+    val screenWarning: Boolean = false,
+    val screenDurationSec: Int = 120
 )
 
 /**
@@ -282,9 +283,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
 
     fun onScreenConsentResult(resultCode: Int, data: android.content.Intent?) {
         if (resultCode != android.app.Activity.RESULT_OK || data == null) return
-        val duration = runCatching {
-            kotlinx.coroutines.runBlocking { container.prefsStore.prefs.first().let { 90 } }
-        }.getOrDefault(90)
+        val duration = _uiState.value.screenDurationSec
         container.screenShareManager.startSession(
             resultCode = resultCode,
             data = data,
@@ -306,6 +305,12 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     fun stopScreenShare() {
         container.screenShareManager.stop()
         _uiState.update { it.copy(screenShareActive = false, screenSecondsRemaining = 0, screenWarning = false) }
+    }
+
+    fun setScreenDuration(seconds: Int) {
+        val allowed = setOf(120, 300, 600)
+        val v = if (seconds in allowed) seconds else 120
+        _uiState.update { it.copy(screenDurationSec = v) }
     }
 
     fun onCommandChange(text: String) {
