@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -55,7 +56,10 @@ data class AgentUiState(
     val darkTheme: Boolean = true,
     val pendingApproval: PendingApproval? = null,
     val toolIds: List<String> = emptyList(),
-    val sttAvailable: Boolean = true
+    val sttAvailable: Boolean = true,
+    val screenShareActive: Boolean = false,
+    val screenSecondsRemaining: Int = 0,
+    val screenWarning: Boolean = false
 )
 
 /**
@@ -197,6 +201,29 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         launchSafely {
+            container.stateStore.state.collect { state ->
+                _uiState.update { current ->
+                    current.copy(
+                        assistantOn = state != com.mobiagent.ai.assistant.AssistantState.OFF,
+                        statusLine = when (state) {
+                            com.mobiagent.ai.assistant.AssistantState.OFF -> "OFF — assistant inactive"
+                            com.mobiagent.ai.assistant.AssistantState.STARTING -> "STARTING — activating assistant"
+                            com.mobiagent.ai.assistant.AssistantState.ACTIVE,
+                            com.mobiagent.ai.assistant.AssistantState.LISTENING_WAKE -> "LISTENING FOR HEY MOBI"
+                            com.mobiagent.ai.assistant.AssistantState.LISTENING_USER -> "LISTENING TO YOU"
+                            com.mobiagent.ai.assistant.AssistantState.THINKING -> "THINKING — planning your request"
+                            com.mobiagent.ai.assistant.AssistantState.SPEAKING -> "SPEAKING"
+                            com.mobiagent.ai.assistant.AssistantState.RECONNECTING -> "RECONNECTING"
+                            com.mobiagent.ai.assistant.AssistantState.PAUSED_BY_SYSTEM -> "PAUSED BY SYSTEM"
+                            com.mobiagent.ai.assistant.AssistantState.PERMISSION_REQUIRED -> "PERMISSION REQUIRED"
+                            com.mobiagent.ai.assistant.AssistantState.ERROR -> "ERROR"
+                            com.mobiagent.ai.assistant.AssistantState.STOPPING -> "STOPPING"
+                        }
+                    )
+                }
+            }
+        }
+        launchSafely {
             container.approvals.pending.collect { pending ->
                 _uiState.update { it.copy(pendingApproval = pending) }
             }
@@ -248,6 +275,37 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }
         }
+    }
+
+    fun startScreenShareConsentIntent(): android.content.Intent =
+        container.screenCaptureController.createConsentIntent()
+
+    fun onScreenConsentResult(resultCode: Int, data: android.content.Intent?) {
+        if (resultCode != android.app.Activity.RESULT_OK || data == null) return
+        val duration = runCatching {
+            kotlinx.coroutines.runBlocking { container.prefsStore.prefs.first().let { 90 } }
+        }.getOrDefault(90)
+        container.screenShareManager.startSession(
+            resultCode = resultCode,
+            data = data,
+            durationSec = duration,
+            onFrame = { jpeg -> container.conversationManager.onScreenFrame(jpeg) },
+            onTick = { remaining ->
+                _uiState.update { it.copy(screenShareActive = true, screenSecondsRemaining = remaining) }
+            },
+            onWarning = {
+                _uiState.update { it.copy(screenWarning = true) }
+            },
+            onComplete = {
+                _uiState.update { it.copy(screenShareActive = false, screenSecondsRemaining = 0, screenWarning = false) }
+            }
+        )
+        _uiState.update { it.copy(screenShareActive = true, screenWarning = false) }
+    }
+
+    fun stopScreenShare() {
+        container.screenShareManager.stop()
+        _uiState.update { it.copy(screenShareActive = false, screenSecondsRemaining = 0, screenWarning = false) }
     }
 
     fun onCommandChange(text: String) {

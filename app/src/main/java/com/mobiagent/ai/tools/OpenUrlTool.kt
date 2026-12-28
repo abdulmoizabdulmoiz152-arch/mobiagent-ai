@@ -68,8 +68,14 @@ class OpenAppTool(private val context: Context) : DeviceTool {
         val app = arguments.optString("app").trim().lowercase()
         val pkg = arguments.optString("package").trim()
         if (app.isEmpty() && pkg.isEmpty()) return "Provide 'app' or 'package'"
-        if (app.isNotEmpty() && !ALLOWED_APPS.containsKey(app)) return "App not in allowlist: $app"
-        if (pkg.isNotEmpty() && pkg !in ALLOWED_PACKAGES) return "Package not in allowlist: $pkg"
+        val catalog = com.mobiagent.ai.apps.AppCatalog(context)
+        val launchable = catalog.listLaunchable()
+        if (app.isNotEmpty() && launchable.none { it.label.lowercase() == app || it.packageName == app }) {
+            return "App not installed or not launchable: $app"
+        }
+        if (pkg.isNotEmpty() && context.packageManager.getLaunchIntentForPackage(pkg) == null) {
+            return "Package not installed or not launchable: $pkg"
+        }
         return null
     }
 

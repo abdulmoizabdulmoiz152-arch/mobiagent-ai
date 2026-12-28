@@ -24,6 +24,7 @@ sealed class LiveEvent {
     data class ToolCall(val name: String, val id: String, val argsJson: String) : LiveEvent()
     data class ResumptionHandle(val handle: String) : LiveEvent()
     data class GoAway(val timeLeftMs: Long) : LiveEvent()
+    object TurnComplete : LiveEvent()
     data class Closed(val code: Int, val reason: String) : LiveEvent()
     data class Error(val message: String) : LiveEvent()
 }

@@ -9,6 +9,8 @@ import com.mobiagent.ai.policy.PolicyEngine
 import com.mobiagent.ai.providers.AiProvider
 import com.mobiagent.ai.providers.GeminiProvider
 import com.mobiagent.ai.security.SecretStore
+import kotlinx.coroutines.flow.first
+import com.mobiagent.ai.session.ConversationSessionManager
 import com.mobiagent.ai.tools.CreateLocalNoteTool
 import com.mobiagent.ai.tools.OpenAppTool
 import com.mobiagent.ai.tools.OpenUriTool
@@ -39,6 +41,20 @@ class AppContainer(app: Application) {
     }
     val engine = AgentEngine(registry, policy, db, approvals)
     val voice = VoiceController(app)
+    val screenCaptureController = com.mobiagent.ai.screen.ScreenCaptureController(app)
+    val screenShareManager = com.mobiagent.ai.screen.ScreenShareManager(app, screenCaptureController)
+    val conversationManager = ConversationSessionManager(
+        context = app,
+        stateStore = stateStore,
+        secretStore = secretStore,
+        modelIdProvider = {
+            val configured = runCatching { kotlinx.coroutines.runBlocking { prefsStore.prefs.first().modelId } }.getOrDefault("gemini-3.5-flash-lite")
+            if (configured.contains("live", ignoreCase = true)) configured else "gemini-live-1"
+        },
+        localeProvider = {
+            runCatching { kotlinx.coroutines.runBlocking { prefsStore.prefs.first().responseLanguageTag } }.getOrDefault("en-US")
+        }
+    )
 }
 
 class MobiAgentApplication : Application() {

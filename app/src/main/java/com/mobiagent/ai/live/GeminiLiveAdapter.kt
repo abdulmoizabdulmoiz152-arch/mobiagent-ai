@@ -108,6 +108,9 @@ class GeminiLiveAdapter(
             if (!inTr.isNullOrBlank()) _events.tryEmit(LiveEvent.Transcription(inTr, true))
             val outTr = serverContent.optJSONObject("outputTranscription")?.optString("text")
             if (!outTr.isNullOrBlank()) _events.tryEmit(LiveEvent.Transcription(outTr, false))
+            if (serverContent.optBoolean("turnComplete", false)) {
+                _events.tryEmit(LiveEvent.TurnComplete)
+            }
             if (serverContent.has("goAway")) {
                 val ga = serverContent.optJSONObject("goAway")
                 _events.tryEmit(LiveEvent.GoAway(ga?.optLong("timeLeft", 0) ?: 0))
