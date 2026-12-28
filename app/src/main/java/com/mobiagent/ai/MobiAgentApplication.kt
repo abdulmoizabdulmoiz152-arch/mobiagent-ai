@@ -11,6 +11,12 @@ import com.mobiagent.ai.providers.GeminiProvider
 import com.mobiagent.ai.security.SecretStore
 import kotlinx.coroutines.flow.first
 import com.mobiagent.ai.accessibility.AccessibilityController
+import com.mobiagent.ai.agents.AgentOrchestrator
+import com.mobiagent.ai.external.ExternalToolRegistry
+import com.mobiagent.ai.external.FreebuffAdapter
+import com.mobiagent.ai.external.GoogleAIStudioAdapter
+import com.mobiagent.ai.external.AntigravityAdapter
+import com.mobiagent.ai.performance.PerformanceMonitor
 import com.mobiagent.ai.project.ProjectBuilder
 import com.mobiagent.ai.project.ProjectRepository
 import com.mobiagent.ai.session.ConversationSessionManager
@@ -55,6 +61,13 @@ class AppContainer(app: Application) {
     val accessibilityController = AccessibilityController(app, prefsStore)
     val screenCaptureController = com.mobiagent.ai.screen.ScreenCaptureController(app)
     val screenShareManager = com.mobiagent.ai.screen.ScreenShareManager(app, screenCaptureController)
+    val agentOrchestrator = AgentOrchestrator(provider = provider, registry = registry)
+    val performanceMonitor = PerformanceMonitor(app)
+    val externalToolRegistry = ExternalToolRegistry().apply {
+        register(FreebuffAdapter())
+        register(GoogleAIStudioAdapter())
+        register(AntigravityAdapter())
+    }
     val conversationManager = ConversationSessionManager(
         context = app,
         stateStore = stateStore,
