@@ -213,6 +213,55 @@ class ShareTextTool(private val context: Context) : DeviceTool {
     }
 }
 
+/** Opens WhatsApp with a prefilled recipient and draft message (R3 handoff). Never claims delivery. */
+class WhatsAppSendTool(private val context: Context) : DeviceTool {
+    override val descriptor = ToolDescriptor(
+        id = "whatsapp_send",
+        displayName = "WhatsApp send",
+        description = "Open WhatsApp with a draft message for the user to review and send. Delivery is not claimed by MobiAgent.",
+        inputHint = "{\"recipient\":\"+1234567890\",\"text\":\"Hello\"}",
+        requiredArgs = listOf("recipient", "text"),
+        risk = RiskLevel.R3_EXTERNAL_SIDE_EFFECT,
+        requiresConfirmation = true,
+        expectedPostcondition = "WhatsApp opened with draft; user must tap Send in WhatsApp."
+    )
+
+    override fun validate(arguments: org.json.JSONObject): String? {
+        val recipient = arguments.optString("recipient").trim()
+        val text = arguments.optString("text").trim()
+        if (recipient.isEmpty()) return "Provide 'recipient' (phone number or WhatsApp ID)"
+        if (text.isEmpty()) return "Provide 'text' (message body)"
+        val pm = context.packageManager
+        if (pm.getLaunchIntentForPackage("com.whatsapp") == null) {
+            return "WhatsApp is not installed on this device."
+        }
+        return null
+    }
+
+    override suspend fun execute(arguments: org.json.JSONObject): ToolResult {
+        validate(arguments)?.let { return ToolResult(false, it, errorCode = ToolErrorCode.INVALID_ARGUMENTS) }
+        val recipient = arguments.optString("recipient").trim()
+        val text = arguments.optString("text").trim()
+        return try {
+            val uri = Uri.parse("https://wa.me/$recipient?text=" + java.net.URLEncoder.encode(text, "UTF-8"))
+            val intent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (intent.resolveActivity(context.packageManager) == null) {
+                return ToolResult(false, "Could not open WhatsApp", errorCode = ToolErrorCode.PLATFORM_UNSUPPORTED)
+            }
+            context.startActivity(intent)
+            ToolResult(
+                success = true,
+                message = "WhatsApp opened with draft for $recipient. Review and tap Send in WhatsApp — MobiAgent does not claim delivery.",
+                evidence = "WhatsApp VIEW intent started"
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            ToolResult(false, "Could not open WhatsApp (${e.javaClass.simpleName}).", errorCode = ToolErrorCode.INTERNAL_ERROR)
+        }
+    }
+}
+
 /** Browser handoff search (no custom scraper; docs/05 section 8). */
 class WebSearchHandoffTool(private val context: Context) : DeviceTool {
     override val descriptor = ToolDescriptor(
