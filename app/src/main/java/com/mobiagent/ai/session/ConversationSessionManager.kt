@@ -7,6 +7,7 @@ import com.mobiagent.ai.audio.AudioPlayback
 import com.mobiagent.ai.live.GeminiLiveAdapter
 import com.mobiagent.ai.live.LiveConfig
 import com.mobiagent.ai.live.LiveEvent
+import com.mobiagent.ai.memory.MemoryRepository
 import com.mobiagent.ai.security.SecretStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -21,7 +22,8 @@ class ConversationSessionManager(
     private val stateStore: AssistantStateStore,
     private val secretStore: SecretStore,
     private val modelIdProvider: () -> String,
-    private val localeProvider: () -> String
+    private val localeProvider: () -> String,
+    private val memoryRepository: MemoryRepository? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val adapter = GeminiLiveAdapter()
@@ -144,6 +146,7 @@ class ConversationSessionManager(
     fun sendText(text: String) {
         if (!active.get()) return
         transcript.append("User: $text\n")
+        scope.launch { runCatching { memoryRepository?.save("context", text, "low", "chat") } }
         adapter.sendText(text)
         stateStore.set(AssistantState.THINKING)
     }
