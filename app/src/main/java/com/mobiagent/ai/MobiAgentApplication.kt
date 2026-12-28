@@ -10,6 +10,7 @@ import com.mobiagent.ai.providers.AiProvider
 import com.mobiagent.ai.providers.GeminiProvider
 import com.mobiagent.ai.security.SecretStore
 import kotlinx.coroutines.flow.first
+import com.mobiagent.ai.accessibility.AccessibilityController
 import com.mobiagent.ai.session.ConversationSessionManager
 import com.mobiagent.ai.tools.CreateLocalNoteTool
 import com.mobiagent.ai.tools.OpenAppTool
@@ -41,6 +42,7 @@ class AppContainer(app: Application) {
     }
     val engine = AgentEngine(registry, policy, db, approvals)
     val voice = VoiceController(app)
+    val accessibilityController = AccessibilityController(app, prefsStore)
     val screenCaptureController = com.mobiagent.ai.screen.ScreenCaptureController(app)
     val screenShareManager = com.mobiagent.ai.screen.ScreenShareManager(app, screenCaptureController)
     val conversationManager = ConversationSessionManager(
@@ -57,6 +59,11 @@ class AppContainer(app: Application) {
     )
 }
 
+/** Holds the active AccessibilityController so MobiAccessibilityService can forward events. */
+object AccessibilityServiceHolder {
+    var controller: AccessibilityController? = null
+}
+
 class MobiAgentApplication : Application() {
     lateinit var container: AppContainer
         private set
@@ -64,5 +71,6 @@ class MobiAgentApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         container = AppContainer(this)
+        AccessibilityServiceHolder.controller = container.accessibilityController
     }
 }

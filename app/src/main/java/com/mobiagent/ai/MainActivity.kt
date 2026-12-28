@@ -19,8 +19,13 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             val ui by viewModel.uiState.collectAsState()
+            val app = applicationContext as MobiAgentApplication
             MobiAgentTheme(darkTheme = ui.darkTheme) {
-                AppRoot(viewModel)
+                AppRoot(
+                    viewModel = viewModel,
+                    prefsStore = app.container.prefsStore,
+                    appCatalog = com.mobiagent.ai.apps.AppCatalog(app)
+                )
             }
         }
     }

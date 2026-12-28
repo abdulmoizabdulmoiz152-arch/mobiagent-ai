@@ -9,8 +9,10 @@ import android.provider.Settings as AndroidSettings
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -21,6 +23,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -28,6 +31,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -36,14 +40,26 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.mobiagent.ai.apps.AppCatalog
+import com.mobiagent.ai.data.PreferencesStore
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 @Composable
-fun SettingsScreen(viewModel: HomeViewModel, ui: AgentUiState) {
+fun SettingsScreen(
+    viewModel: HomeViewModel,
+    ui: AgentUiState,
+    prefsStore: PreferencesStore,
+    appCatalog: AppCatalog
+) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var keyInput by remember { mutableStateOf("") }
     var modelInput by remember(ui.modelId) { mutableStateOf(ui.modelId) }
     var showDeleteAllConfirm by remember { mutableStateOf(false) }
     var settingsLaunchError by remember { mutableStateOf<String?>(null) }
+    var screenDuration by remember(ui.screenDurationSec) { mutableStateOf(ui.screenDurationSec) }
+    var voiceIdentity by remember { mutableStateOf("neutral") }
 
     Column(
         modifier = Modifier
@@ -64,7 +80,7 @@ fun SettingsScreen(viewModel: HomeViewModel, ui: AgentUiState) {
         // AI Provider
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("AI Provider — Google Gemini (default)", style = MaterialTheme.typography.titleMedium)
+                Text("AI Provider — Google Gemini", style = MaterialTheme.typography.titleMedium)
                 Text(
                     if (ui.hasApiKey) "API key: configured and encrypted with Android Keystore"
                     else "API key: not configured",
@@ -114,14 +130,14 @@ fun SettingsScreen(viewModel: HomeViewModel, ui: AgentUiState) {
                     enabled = modelInput.trim().isNotBlank() && modelInput.trim() != ui.modelId
                 ) { Text("Save model") }
                 Text(
-                    "Default: gemini-3.5-flash-lite. The key never appears in logs or source; it is stored encrypted in app-private storage. Like any client-side key, it can be extracted on a compromised device. Provider data terms: https://ai.google.dev/gemini-api/terms",
+                    "The key never appears in logs or source; it is stored encrypted in app-private storage. Like any client-side key, it can be extracted on a compromised device. Provider data terms: https://ai.google.dev/gemini-api/terms",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }
 
-        // Voice & language
+        // Voice & Language
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Voice & Language", style = MaterialTheme.typography.titleMedium)
@@ -129,6 +145,30 @@ fun SettingsScreen(viewModel: HomeViewModel, ui: AgentUiState) {
                     Text("Speak responses (TTS)", modifier = Modifier.weight(1f))
                     Switch(checked = ui.ttsEnabled, onCheckedChange = viewModel::setTtsEnabled)
                 }
+                Text("Assistant voice identity", style = MaterialTheme.typography.labelLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = voiceIdentity == "neutral",
+                        onClick = { voiceIdentity = "neutral" },
+                        label = { Text("Neutral") }
+                    )
+                    FilterChip(
+                        selected = voiceIdentity == "masculine",
+                        onClick = { voiceIdentity = "masculine" },
+                        label = { Text("Masculine") }
+                    )
+                    FilterChip(
+                        selected = voiceIdentity == "feminine",
+                        onClick = { voiceIdentity = "feminine" },
+                        label = { Text("Feminine") }
+                    )
+                }
+                Text(
+                    "Applied to Urdu grammatical agreement in generated responses.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(4.dp))
                 Text("Command and response language", style = MaterialTheme.typography.labelLarge)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
@@ -151,6 +191,51 @@ fun SettingsScreen(viewModel: HomeViewModel, ui: AgentUiState) {
                     Text("Dark theme", modifier = Modifier.weight(1f))
                     Switch(checked = ui.darkTheme, onCheckedChange = viewModel::setDarkTheme)
                 }
+                Button(
+                    onClick = {
+                        scope.launch {
+                            runCatching {
+                                prefsStore.setVoiceIdentity(voiceIdentity)
+                            }
+                        }
+                    },
+                    enabled = voiceIdentity != "neutral"
+                ) { Text("Save voice identity") }
+            }
+        }
+
+        // Screen Sharing
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Screen Sharing", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Screen sharing is separate from the voice assistant, requires explicit Android consent each time, "
+                    + "and stops automatically when the timer expires.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(8.dp))
+                Text("Default duration", style = MaterialTheme.typography.labelLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(120 to "2 min", 300 to "5 min", 600 to "10 min").forEach { (sec, label) ->
+                        FilterChip(
+                            selected = screenDuration == sec,
+                            onClick = { screenDuration = sec },
+                            label = { Text(label) },
+                            modifier = Modifier.padding(end = 8.dp)
+                        )
+                    }
+                }
+                Button(
+                    onClick = {
+                        scope.launch {
+                            runCatching {
+                                prefsStore.setScreenShareDurationSec(screenDuration)
+                                viewModel.setScreenDuration(screenDuration)
+                            }
+                        }
+                    }
+                ) { Text("Save screen-share duration") }
             }
         }
 
@@ -160,11 +245,11 @@ fun SettingsScreen(viewModel: HomeViewModel, ui: AgentUiState) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Permissions", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "Microphone: ${if (micGranted) "granted" else "not granted"} — requested only when you tap Push to talk. Text commands never require it.",
+                    "Microphone: ${if (micGranted) "granted" else "not granted"} — requested only when you use voice input. Text commands never require it.",
                     style = MaterialTheme.typography.bodySmall
                 )
                 Text(
-                    "Speech recognition available: ${if (ui.sttAvailable) "yes" else "no (use text input)"}. No accessibility, screen capture, contacts, or location permissions are requested.",
+                    "Speech recognition available: ${if (ui.sttAvailable) "yes" else "no (use text input)"}. No accessibility, screen capture, contacts, or location permissions are requested by default.",
                     style = MaterialTheme.typography.bodySmall
                 )
                 OutlinedButton(onClick = {
@@ -189,14 +274,73 @@ fun SettingsScreen(viewModel: HomeViewModel, ui: AgentUiState) {
             }
         }
 
-        // Privacy & data
+        // App Allowlist
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("App Allowlist", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "MobiAgent only acts within apps you allow here. Apps are shown under Android package-visibility rules.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(8.dp))
+                val allowlistPrefs = remember {
+                    mutableStateOf(
+                        runCatching { kotlinx.coroutines.runBlocking { prefsStore.prefs.first().appAllowlist } }
+                            .getOrDefault("")
+                            .split(",")
+                            .filter { it.isNotBlank() }
+                            .toMutableSet()
+                    )
+                }
+                val apps = remember { appCatalog.listLaunchable() }
+                if (apps.isEmpty()) {
+                    Text("No launchable apps detected.", style = MaterialTheme.typography.bodySmall)
+                } else {
+                    apps.take(30).forEach { app ->
+                        val isSelected = allowlistPrefs.value.contains(app.packageName)
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = isSelected,
+                                onCheckedChange = { checked ->
+                                    if (checked) allowlistPrefs.value += app.packageName
+                                    else allowlistPrefs.value -= app.packageName
+                                }
+                            )
+                            Column {
+                                Text(app.packageName, style = MaterialTheme.typography.bodyMedium)
+                                Text(app.label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Spacer(Modifier.weight(1f))
+                        }
+                    }
+                }
+                Button(
+                    onClick = {
+                        scope.launch {
+                            runCatching {
+                                prefsStore.setAppAllowlist(allowlistPrefs.value.joinToString(","))
+                            }
+                        }
+                    }
+                ) { Text("Save app allowlist") }
+            }
+        }
+
+        // Privacy & Data
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Privacy & Data", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "Stored locally: task history (commands, step summaries, outcomes), approval records, and local notes. Chat messages stay in memory for this session only. No audio recordings or screen frames are stored.",
+                    "Stored locally: task history (commands, step summaries, outcomes), approval records, and local notes. "
+                    + "Chat messages stay in memory for this session only. No audio recordings or screen frames are stored. "
+                    + "Cloud sync is disabled by default.",
                     style = MaterialTheme.typography.bodySmall
                 )
+                Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = viewModel::clearConversation) { Text("Clear conversation") }
                     TextButton(onClick = { showDeleteAllConfirm = true }) { Text("Delete all local data") }
@@ -223,14 +367,14 @@ fun SettingsScreen(viewModel: HomeViewModel, ui: AgentUiState) {
                     style = MaterialTheme.typography.bodySmall
                 )
                 Text(
-                    "Known P0 limits: Gemini text generation only (no Gemini Live realtime voice, no screen capture, no accessibility automation, no OpenRouter/Groq yet).",
+                    "Version: 2.0.0 · Screen share: 2/5/10 min · Memory: local-first encrypted · Wake word: Hey Mobi (Vosk, model not bundled)",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }
 
-        Text("MobiAgent AI 0.1.0 — P0 vertical slice", style = MaterialTheme.typography.bodySmall)
+        Text("MobiAgent AI 2.0.0", style = MaterialTheme.typography.bodySmall)
     }
 
     if (showDeleteAllConfirm) {

@@ -14,12 +14,32 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import com.mobiagent.ai.data.PreferencesStore
+import kotlinx.coroutines.flow.first
 
 @Composable
-fun AppRoot(viewModel: HomeViewModel) {
+fun AppRoot(
+    viewModel: HomeViewModel,
+    prefsStore: PreferencesStore,
+    appCatalog: com.mobiagent.ai.apps.AppCatalog
+) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
     val ui by viewModel.uiState.collectAsState()
+
+    // Show onboarding on first launch; after completion, show the main app.
+    val prefs by prefsStore.prefs.collectAsState(initial = com.mobiagent.ai.data.UserPrefs())
+    val showOnboarding = !prefs.hasCompletedOnboarding
+
+    if (showOnboarding) {
+        OnboardingScreen(
+            appCatalog = appCatalog,
+            prefsStore = prefsStore,
+            onFinish = { /* completion is reflected via prefs.hasCompletedOnboarding */ }
+        )
+        return
+    }
 
     Scaffold(
         bottomBar = {
@@ -38,7 +58,7 @@ fun AppRoot(viewModel: HomeViewModel) {
                 1 -> ScreenTab(viewModel = viewModel, ui = ui)
                 2 -> AppsTab(viewModel = viewModel, ui = ui)
                 3 -> TasksScreen(viewModel = viewModel, ui = ui, onOpenHome = { tab = 0 })
-                else -> SettingsScreen(viewModel = viewModel, ui = ui)
+                else -> SettingsScreen(viewModel = viewModel, ui = ui, prefsStore = prefsStore, appCatalog = appCatalog)
             }
         }
     }
