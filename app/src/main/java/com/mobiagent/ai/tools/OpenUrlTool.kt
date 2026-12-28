@@ -262,6 +262,50 @@ class WhatsAppSendTool(private val context: Context) : DeviceTool {
     }
 }
 
+/** Creates or overwrites a project file in the local workspace (R2 local write). */
+class CreateProjectFileTool(private val builder: com.mobiagent.ai.project.ProjectBuilder) : DeviceTool {
+    override val descriptor = ToolDescriptor(
+        id = "create_project_file",
+        displayName = "Create project file",
+        description = "Create or overwrite a file in the MobiAgent project workspace.",
+        inputHint = "{\"path\":\"index.html\",\"content\":\"<h1>Hello</h1>\"}",
+        requiredArgs = listOf("path", "content"),
+        risk = RiskLevel.R2_LOCAL_WRITE,
+        requiresConfirmation = false,
+        expectedPostcondition = "File saved in the local project workspace."
+    )
+
+    override fun validate(arguments: org.json.JSONObject): String? {
+        val path = arguments.optString("path").trim()
+        val content = arguments.optString("content")
+        if (path.isEmpty()) return "Provide 'path' (e.g., index.html)"
+        if (content.isNullOrEmpty()) return "Provide 'content' (file body)"
+        return null
+    }
+
+    override suspend fun execute(arguments: org.json.JSONObject): ToolResult {
+        validate(arguments)?.let { return ToolResult(false, it, errorCode = ToolErrorCode.INVALID_ARGUMENTS) }
+        val path = arguments.optString("path").trim()
+        val content = arguments.optString("content")
+        return try {
+            val ok = builder.createFile(path, content)
+            if (ok) {
+                ToolResult(
+                    success = true,
+                    message = "Created project file: $path",
+                    evidence = "Local file written"
+                )
+            } else {
+                ToolResult(false, "Could not create project file: $path", errorCode = ToolErrorCode.INTERNAL_ERROR)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            ToolResult(false, "Could not create project file (${e.javaClass.simpleName}).", errorCode = ToolErrorCode.INTERNAL_ERROR)
+        }
+    }
+}
+
 /** Browser handoff search (no custom scraper; docs/05 section 8). */
 class WebSearchHandoffTool(private val context: Context) : DeviceTool {
     override val descriptor = ToolDescriptor(

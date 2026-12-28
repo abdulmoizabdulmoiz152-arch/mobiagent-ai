@@ -11,6 +11,8 @@ import com.mobiagent.ai.providers.GeminiProvider
 import com.mobiagent.ai.security.SecretStore
 import kotlinx.coroutines.flow.first
 import com.mobiagent.ai.accessibility.AccessibilityController
+import com.mobiagent.ai.project.ProjectBuilder
+import com.mobiagent.ai.project.ProjectRepository
 import com.mobiagent.ai.session.ConversationSessionManager
 import com.mobiagent.ai.tools.CreateLocalNoteTool
 import com.mobiagent.ai.tools.OpenAppTool
@@ -21,6 +23,7 @@ import com.mobiagent.ai.tools.ToolRegistry
 import com.mobiagent.ai.tools.WhatsAppSendTool
 import com.mobiagent.ai.tools.WebSearchHandoffTool
 import com.mobiagent.ai.tools.WebSearchResearchTool
+import com.mobiagent.ai.tools.CreateProjectFileTool
 import com.mobiagent.ai.voice.VoiceController
 
 /** Manual dependency container (single-module P0 slice). */
@@ -34,6 +37,8 @@ class AppContainer(app: Application) {
     val provider: AiProvider = GeminiProvider()
     val policy = PolicyEngine()
     val approvals = ApprovalCoordinator()
+    val projectRepository = ProjectRepository(app)
+    val projectBuilder = ProjectBuilder(app, projectRepository)
     val registry = ToolRegistry().apply {
         register(SpeakResponseTool())
         register(OpenUriTool(app))
@@ -43,6 +48,7 @@ class AppContainer(app: Application) {
         register(ShareTextTool(app))
         register(WhatsAppSendTool(app))
         register(WebSearchResearchTool(context = app))
+        register(CreateProjectFileTool(builder = projectBuilder))
     }
     val engine = AgentEngine(registry, policy, db, approvals)
     val voice = VoiceController(app)
