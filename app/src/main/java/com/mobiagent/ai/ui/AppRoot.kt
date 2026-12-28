@@ -24,46 +24,26 @@ fun AppRoot(viewModel: HomeViewModel) {
     Scaffold(
         bottomBar = {
             NavigationBar {
-                NavigationBarItem(
-                    selected = tab == 0,
-                    onClick = { tab = 0 },
-                    icon = { Text("🎙") },
-                    label = { Text("Home") }
-                )
-                NavigationBarItem(
-                    selected = tab == 1,
-                    onClick = { tab = 1 },
-                    icon = { Text("📋") },
-                    label = { Text("Tasks") }
-                )
-                NavigationBarItem(
-                    selected = tab == 2,
-                    onClick = { tab = 2 },
-                    icon = { Text("⚙") },
-                    label = { Text("Settings") }
-                )
+                NavigationBarItem(selected = tab == 0, onClick = { tab = 0 }, icon = { Text("🎙") }, label = { Text("Conversation") })
+                NavigationBarItem(selected = tab == 1, onClick = { tab = 1 }, icon = { Text("🖥") }, label = { Text("Screen") })
+                NavigationBarItem(selected = tab == 2, onClick = { tab = 2 }, icon = { Text("📱") }, label = { Text("Apps") })
+                NavigationBarItem(selected = tab == 3, onClick = { tab = 3 }, icon = { Text("📋") }, label = { Text("Tasks") })
+                NavigationBarItem(selected = tab == 4, onClick = { tab = 4 }, icon = { Text("⚙") }, label = { Text("Settings") })
             }
         }
     ) { padding ->
         Box(modifier = Modifier.fillMaxSize().padding(padding).imePadding()) {
             when (tab) {
-                0 -> HomeScreen(
-                    viewModel = viewModel,
-                    ui = ui,
-                    onOpenSettings = { tab = 2 },
-                    onOpenTasks = { tab = 1 }
-                )
-                1 -> TasksScreen(viewModel = viewModel, ui = ui, onOpenHome = { tab = 0 })
+                0 -> HomeScreen(viewModel = viewModel, ui = ui, onOpenSettings = { tab = 4 }, onOpenTasks = { tab = 3 })
+                1 -> ScreenTab(viewModel = viewModel, ui = ui)
+                2 -> AppsTab(viewModel = viewModel, ui = ui)
+                3 -> TasksScreen(viewModel = viewModel, ui = ui, onOpenHome = { tab = 0 })
                 else -> SettingsScreen(viewModel = viewModel, ui = ui)
             }
         }
     }
 
     ui.pendingApproval?.let { pending ->
-        ApprovalDialog(
-            pending = pending,
-            onConfirm = viewModel::approvePending,
-            onCancel = viewModel::denyPending
-        )
+        ApprovalDialog(pending = pending, onConfirm = viewModel::approvePending, onCancel = viewModel::denyPending)
     }
 }

@@ -19,7 +19,10 @@ import com.mobiagent.ai.tools.WebSearchHandoffTool
 import com.mobiagent.ai.voice.VoiceController
 
 /** Manual dependency container (single-module P0 slice). */
+import com.mobiagent.ai.assistant.AssistantStateStore
+
 class AppContainer(app: Application) {
+    val stateStore = AssistantStateStore()
     val db: AppDatabase = AppDatabase.get(app)
     val secretStore = SecretStore(app)
     val prefsStore = PreferencesStore(app)

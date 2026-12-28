@@ -210,6 +210,19 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
             } else {
                 "SETUP NEEDED — add a Gemini API key in Settings"
             }
+            container.stateStore.set(com.mobiagent.ai.assistant.AssistantState.ACTIVE)
+            val intent = android.content.Intent(getApplication(), com.mobiagent.ai.service.AssistantForegroundService::class.java)
+            try {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                    getApplication<android.app.Application>().startForegroundService(intent)
+                } else {
+                    getApplication<android.app.Application>().startService(intent)
+                }
+            } catch (e: Exception) {
+                container.stateStore.set(com.mobiagent.ai.assistant.AssistantState.ERROR)
+                _uiState.update { it.copy(assistantOn = false, statusLine = "ERROR — could not start assistant service" ) }
+                return
+            }
             _uiState.update { it.copy(assistantOn = true, statusLine = status) }
         } else {
             val wasThinking = _uiState.value.thinking
@@ -219,6 +232,10 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
             container.approvals.cancelPending()
             container.voice.cancelListening()
             container.voice.stopSpeaking()
+            try {
+                getApplication<android.app.Application>().stopService(android.content.Intent(getApplication(), com.mobiagent.ai.service.AssistantForegroundService::class.java))
+            } catch (_: Exception) { }
+            container.stateStore.set(com.mobiagent.ai.assistant.AssistantState.OFF)
             _uiState.update {
                 it.copy(
                     assistantOn = false,
