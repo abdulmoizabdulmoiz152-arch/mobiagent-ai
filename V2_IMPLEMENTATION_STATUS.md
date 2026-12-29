@@ -5,13 +5,14 @@ Date: 2026-12-29
 Target: Nokia 3.4, Android 12, 4GB RAM, package `com.mobiagent.ai`, minSdk 31, target/compileSdk 34, versionName `2.0.0`, versionCode 2
 
 ## Build verification
-- `./gradlew :app:compileDebugKotlin --offline` → BUILD SUCCESSFUL
-- `./gradlew :app:testDebugUnitTest --offline` → BUILD SUCCESSFUL (114 tests, 0 failures)
-- `./gradlew :app:lintDebug` → BUILD SUCCESSFUL
+- `./gradlew :app:compileDebugKotlin` → BUILD SUCCESSFUL
+- `./gradlew :app:testDebugUnitTest` → BUILD SUCCESSFUL (125 tests, 0 failures)
+- `./gradlew :app:lintDebug` → BUILD SUCCESSFUL (no errors)
 - `./gradlew :app:assembleDebug` → BUILD SUCCESSFUL
 - APK: `app/build/outputs/apk/debug/app-debug.apk`
-- Size: 69,643,230 bytes
-- SHA-256: `f55eb7bd00e6ffbff252a73c4d6a20294b2bd0977ac408850d38e2b4500b39a5`
+- Size: 110,749,172 bytes (includes bundled 41,205,931-byte Vosk wake-word model zip)
+- CI run: https://github.com/abdulmoizabdulmoiz152-arch/mobiagent-ai/actions/runs/52547414892 (completed, success)
+- CI artifact: `MobiAgent_AI_V2_COMPLETE_FINAL_APK` → `MobiAgent_AI_V2_FINAL.apk`, 110,749,172 bytes, SHA-256 `445e80a24d6d38e6732d3cd1c6fd99e45b9160b341b4843899941b5f53789fa2`, ZIP integrity OK
 
 ## Module status
 
@@ -40,4 +41,3 @@ Target: Nokia 3.4, Android 12, 4GB RAM, package `com.mobiagent.ai`, minSdk 31, t
 1. No Nokia 3.4 / Android 12 device → all runtime behavior NOT DEVICE VERIFIED
 2. No Gemini API key → live provider/Live/vision/research network behavior not exercised live
 3. No cloud backend → cloud sync disabled by design (correct per PRD)
-4. CI run on final commit pending

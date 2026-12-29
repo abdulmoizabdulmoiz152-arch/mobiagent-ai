@@ -18,10 +18,11 @@ minSdk: 31, targetSdk: 34
 - Performance/storage/battery monitoring with honest unavailable values.
 
 ## Build
-- APK: `app-debug.apk` (69,643,230 bytes)
-- SHA-256: `f55eb7bd00e6ffbff252a73c4d6a20294b2bd0977ac408850d38e2b4500b39a5`
-- Unit tests: 114 passing, 0 failures
+- APK: `MobiAgent_AI_V2_FINAL.apk` (110,749,172 bytes; includes bundled 41,205,931-byte Vosk wake-word model zip)
+- SHA-256: `445e80a24d6d38e6732d3cd1c6fd99e45b9160b341b4843899941b5f53789fa2`
+- Unit tests: 125 passing, 0 failures
 - Lint: clean
+- CI artifact `MobiAgent_AI_V2_COMPLETE_FINAL_APK`: run 52547414892 success
 
 ## Known limitations
 - All runtime/device behavior NOT DEVICE VERIFIED (no Nokia 3.4 / Android 12 device available).

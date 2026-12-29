@@ -11,7 +11,7 @@ Device target: Nokia 3.4 / Android 12 (NOT DEVICE VERIFIED in this environment)
 - Lint: `./gradlew :app:lintDebug` → BUILD SUCCESSFUL (no lint errors reported)
 - Assemble: `./gradlew :app:assembleDebug` → BUILD SUCCESSFUL
 
-Test count: **114 unit tests, 0 failures, 0 errors, 0 skipped**.
+Test count: **125 unit tests, 0 failures, 0 errors, 0 skipped**.
 
 Test files:
 - `AuditRegressionTest.kt` (existing baseline)
@@ -23,6 +23,7 @@ Test files:
 - `V2CoreUnitTest.kt` (new) — 19 tests
 - `V2OrchestrationQueueTest.kt` (new) — 14 tests
 - `V2ResearchProviderTest.kt` (new) — 11 tests
+- `V2AppControlVoiceFixTest.kt` (new regression) — 5 tests: bundled wake-model asset checksum/size, `UtteranceTracker` stale-callback guards, wake aliases, planner prompt action-first/reply-last ordering, full accessibility context preserved
 
 ## 2. Module coverage
 
@@ -55,11 +56,13 @@ Test files:
 - Package: `com.mobiagent.ai`
 - Version name: `2.0.0`, version code `2`
 - minSdk 31, targetSdk 34
-- Size: 69,643,230 bytes (≈66.4 MB)
-- SHA-256: `f55eb7bd00e6ffbff252a73c4d6a20294b2bd0977ac408850d38e2b4500b39a5`
+- Size: 110,749,172 bytes (≈105.6 MB; includes bundled 41,205,931-byte Vosk wake-word model zip)
+- SHA-256: `445e80a24d6d38e6732d3cd1c6fd99e45b9160b341b4843899941b5f53789fa2` (CI artifact)
 - Local path: `app/build/outputs/apk/debug/app-debug.apk`
 
 ## 6. CI status
 
 - Workflow `.github/workflows/android-build.yml` builds on push to `feature/v2-always-on-screen-agent`.
-- CI verification is pending on the final pushed commit.
+- CI run 52547414892 → completed, success.
+- Artifact `MobiAgent_AI_V2_COMPLETE_FINAL_APK` → `MobiAgent_AI_V2_FINAL.apk` and `.sha256`.
+- Run URL: https://github.com/abdulmoizabdulmoiz152-arch/mobiagent-ai/actions/runs/52547414892

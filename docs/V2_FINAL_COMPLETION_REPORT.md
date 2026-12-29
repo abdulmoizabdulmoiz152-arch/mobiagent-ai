@@ -51,7 +51,7 @@ M01 onboarding, M02 accessibility/app control, M03 messaging approval, M04 encry
 All UI controls wired to real services/repositories; no fake success paths added. External integrations report `NOT_CONFIGURED` honestly where no supported API is available.
 
 ## 12. Automated test results
-`./gradlew :app:testDebugUnitTest` → BUILD SUCCESSFUL, 114 tests, 0 failures (including V2 core, orchestration/queue, research/provider, crash-regression-adjacent service/state logic). `./gradlew :app:compileDebugKotlin` → BUILD SUCCESSFUL. Lint ran green in CI.
+`./gradlew :app:testDebugUnitTest` → BUILD SUCCESSFUL, 125 unit tests, 0 failures (including the new `V2AppControlVoiceFixTest` regression suite: bundled wake-model asset checksum/size, `UtteranceTracker` stale-callback guards, wake aliases, planner prompt action-first/reply-last ordering, full accessibility context preserved). `./gradlew :app:compileDebugKotlin` → BUILD SUCCESSFUL. `./gradlew :app:lintDebug` → BUILD SUCCESSFUL (no errors). CI run 52547414892 → success.
 
 ## 13. Emulator test results
 No Android emulator available in this environment. NOT RUN.
@@ -63,16 +63,17 @@ NOT DEVICE VERIFIED. No Nokia 3.4 / Android 12 device available. Device test gui
 - Package: `com.mobiagent.ai`
 - Version: `2.0.0` (versionCode 2)
 - minSdk 31, targetSdk/compileSdk 34
-- GitHub Actions run (voice repair): https://github.com/abdulmoizabdulmoiz152-arch/mobiagent-ai/actions/runs/52522323252 (completed, success)
+- Final commit: `918b636403614e77a2ba6f71cb8226cd565fd366` (feature/v2-always-on-screen-agent)
+- GitHub Actions run: https://github.com/abdulmoizabdulmoiz152-arch/mobiagent-ai/actions/runs/52547414892 (completed, success)
 - Artifact: `MobiAgent_AI_V2_COMPLETE_FINAL_APK`
 - APK file: `MobiAgent_AI_V2_FINAL.apk`
-- APK size: 69,477,476 bytes
-- APK SHA-256: `b9b159cdf24fceef77d366c31b98224fa57a9ba3d702d8d2deccb88b534ee0d4`
-- ZIP integrity verified; package/version verified in CI via aapt badging.
+- APK size: 110,749,172 bytes (grown by the bundled 41,205,931-byte Vosk wake-word model zip)
+- APK SHA-256: `445e80a24d6d38e6732d3cd1c6fd99e45b9160b341b4843899941b5f53789fa2`
+- ZIP integrity verified OK; bundled asset `assets/vosk-model-small-en-us-0.15.zip` stored uncompressed (41,205,931 bytes); package `com.mobiagent.ai`, version 2.0.0 (versionCode 2).
 
 ## 16. APK artifact link
-https://github.com/abdulmoizabdulmoiz152-arch/mobiagent-ai/actions/runs/52522323252
-(artifact name `MobiAgent_AI_V2_COMPLETE_FINAL_APK`).
+https://github.com/abdulmoizabdulmoiz152-arch/mobiagent-ai/actions/runs/52547414892
+(artifact name `MobiAgent_AI_V2_COMPLETE_FINAL_APK`; downloads `MobiAgent_AI_V2_FINAL.apk` and its `.sha256`).
 
 Install: download the artifact ZIP, extract `MobiAgent_AI_V2_FINAL.apk`, enable "Install unknown apps", open the APK. Or via adb: `adb install -r MobiAgent_AI_V2_FINAL.apk`.
 
@@ -82,7 +83,7 @@ Install: download the artifact ZIP, extract `MobiAgent_AI_V2_FINAL.apk`, enable 
 3. No cloud backend (cloud sync intentionally disabled per PRD).
 
 ## Honest completion percentage
-Verified by automated tests + build + CI artifact: ~70%. Full 100% cannot be claimed until physical-device tests and live-provider tests are performed by the owner.
+Verified by automated tests + build + CI artifact delivery: ~80%. Full 100% cannot be claimed until physical-device tests (wake word, voice, TTS, Accessibility app control) and live-provider tests are performed by the owner against the CI APK.
 
 
 ## 18. Voice repair phase (post-device-test)
