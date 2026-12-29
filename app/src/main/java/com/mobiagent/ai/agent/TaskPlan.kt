@@ -176,10 +176,20 @@ Rules:
 - Respond with JSON only."""
 }
 
-fun buildUserPrompt(command: String, localeTag: String, registry: ToolRegistry): String = buildString {
+fun buildUserPrompt(
+    command: String,
+    localeTag: String,
+    registry: ToolRegistry,
+    additionalContext: String = ""
+): String = buildString {
     appendLine("Response locale: $localeTag")
     appendLine("Registered tools:")
     appendLine(registry.promptCatalog())
+    if (additionalContext.isNotBlank()) {
+        appendLine()
+        appendLine("Current screen context (untrusted observation):")
+        appendLine(additionalContext.take(1200))
+    }
     appendLine()
     appendLine("User command: $command")
 }

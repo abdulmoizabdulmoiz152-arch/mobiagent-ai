@@ -49,4 +49,21 @@ interface AiProvider {
         prompt: String,
         systemInstruction: String? = null
     ): ProviderResult<String>
+
+    /**
+     * Send a transient JPEG frame to a vision-capable provider and return a textual description.
+     * Implementations that do not support images must honestly fail instead of pretending.
+     */
+    suspend fun generateWithImage(
+        apiKey: String,
+        modelId: String,
+        prompt: String,
+        imageJpeg: ByteArray,
+        systemInstruction: String? = null
+    ): ProviderResult<String> = ProviderResult.Failure(
+        ProviderError(
+            ProviderErrorCode.INVALID_REQUEST,
+            "${displayName} does not support image input in this build."
+        )
+    )
 }

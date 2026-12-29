@@ -29,9 +29,11 @@ class ScreenCaptureController(private val context: Context) {
 
     fun createConsentIntent(): Intent = manager.createScreenCaptureIntent()
 
+    @Synchronized
     fun start(resultCode: Int, data: Intent, onFrame: (ByteArray) -> Unit) {
         if (_active.value) return
-        projection = manager.getMediaProjection(resultCode, data)
+        val mediaProjection = manager.getMediaProjection(resultCode, data) ?: return
+        projection = mediaProjection
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val metrics = DisplayMetrics()
         wm.defaultDisplay.getMetrics(metrics)
@@ -39,12 +41,20 @@ class ScreenCaptureController(private val context: Context) {
         val height = (metrics.heightPixels / 2).coerceAtLeast(240)
         imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
         imageReader?.setOnImageAvailableListener({ reader ->
+            if (!_active.value) {
+                reader.acquireLatestImage()?.close()
+                return@setOnImageAvailableListener
+            }
             val now = System.currentTimeMillis()
             if (now - lastFrameMs < 1000) {
                 reader.acquireLatestImage()?.close()
                 return@setOnImageAvailableListener
             }
             val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+            if (!_active.value) {
+                image.close()
+                return@setOnImageAvailableListener
+            }
             try {
                 val plane = image.planes[0]
                 val buffer = plane.buffer
@@ -65,25 +75,31 @@ class ScreenCaptureController(private val context: Context) {
                 image.close()
             }
         }, Handler(Looper.getMainLooper()))
+        _active.value = true
         virtualDisplay = projection?.createVirtualDisplay(
             "mobiagent-screen",
             width, height, metrics.densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             imageReader?.surface, null, Handler(Looper.getMainLooper())
         )
+        if (virtualDisplay == null) {
+            stop()
+            return
+        }
         projection?.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() { stop() }
         }, Handler(Looper.getMainLooper()))
-        _active.value = true
     }
 
+    @Synchronized
     fun stop() {
-        virtualDisplay?.release()
-        imageReader?.close()
-        projection?.stop()
+        _active.value = false
+        runCatching { imageReader?.setOnImageAvailableListener(null, null) }
+        runCatching { virtualDisplay?.release() }
+        runCatching { imageReader?.close() }
+        runCatching { projection?.stop() }
         virtualDisplay = null
         imageReader = null
         projection = null
-        _active.value = false
     }
 }

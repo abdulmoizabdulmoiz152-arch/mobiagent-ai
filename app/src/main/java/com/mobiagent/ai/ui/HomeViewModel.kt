@@ -1,6 +1,7 @@
 package com.mobiagent.ai.ui
 
 import android.app.Application
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.room.withTransaction
@@ -10,7 +11,24 @@ import com.mobiagent.ai.agent.PendingApproval
 import com.mobiagent.ai.data.TaskEntity
 import com.mobiagent.ai.data.TaskStepEntity
 import com.mobiagent.ai.data.deleteTaskCascade
+import com.mobiagent.ai.external.ExternalToolInfo
+import com.mobiagent.ai.memory.MemoryEntity
+import com.mobiagent.ai.memory.MemoryExtraction
+import com.mobiagent.ai.project.ProjectFile
+import com.mobiagent.ai.project.ProjectImportResult
 import com.mobiagent.ai.providers.ProviderResult
+import com.mobiagent.ai.providers.ProviderStatus
+import com.mobiagent.ai.research.ResearchEngine
+import com.mobiagent.ai.research.ResearchEntity
+import com.mobiagent.ai.research.ResearchSummarizer
+import com.mobiagent.ai.screen.ScreenAnalysisResult
+import com.mobiagent.ai.screen.ScreenSharePolicy
+import com.mobiagent.ai.tasks.QueueExecutionOutcome
+import com.mobiagent.ai.tasks.TaskQueueExecution
+import com.mobiagent.ai.tasks.TaskQueuePolicy
+import com.mobiagent.ai.voice.UrduVoiceIdentity
+import com.mobiagent.ai.wake.WakeWordModelDownloader
+import com.mobiagent.ai.wake.WakeWordModelProvisioner
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -21,7 +39,6 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -29,6 +46,8 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.util.Locale
 
 data class ChatMessage(
     val id: Long,
@@ -52,15 +71,42 @@ data class AgentUiState(
     val isSpeaking: Boolean = false,
     val voiceNotice: String? = null,
     val responseLanguageTag: String = "en-US",
+    val voiceIdentity: String = "neutral",
     val ttsEnabled: Boolean = true,
     val darkTheme: Boolean = true,
+    val memoryEnabled: Boolean = true,
+    val memoryLocalOnly: Boolean = true,
+    val cloudSyncOptIn: Boolean = false,
+    val appAllowlist: Set<String> = emptySet(),
     val pendingApproval: PendingApproval? = null,
     val toolIds: List<String> = emptyList(),
     val sttAvailable: Boolean = true,
     val screenShareActive: Boolean = false,
     val screenSecondsRemaining: Int = 0,
     val screenWarning: Boolean = false,
-    val screenDurationSec: Int = 120
+    val screenDurationSec: Int = 120,
+    val screenCurrentTotalSec: Int = 120,
+    val screenAnalyzing: Boolean = false,
+    val screenAnalysisSummary: String? = null,
+    val screenNotice: String? = null,
+    val wakeModelInstalled: Boolean = false,
+    val wakeModelBusy: Boolean = false,
+    val wakeModelProgress: String = "",
+    val wakeModelMessage: String? = null,
+    val accessibilityEnabled: Boolean = false,
+    val performanceReport: String = "Tap Refresh to measure current memory, storage and battery.",
+    val performanceBusy: Boolean = false,
+    val lastCacheFreed: String? = null,
+    val providerStatuses: List<ProviderStatus> = emptyList(),
+    val externalStatuses: List<ExternalToolInfo> = emptyList(),
+    val queueNotice: String? = null,
+    val projectMessage: String? = null,
+    val projectImportNeedsOverwrite: Boolean = false,
+    val researchSummary: String? = null,
+    val researchBusy: Boolean = false,
+    val orchestratorReport: String? = null,
+    val orchestratorRunning: Boolean = false,
+    val memoryNotice: String? = null
 )
 
 /**
@@ -111,6 +157,11 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    val queuedTasks: StateFlow<List<com.mobiagent.ai.tasks.TaskEntity>> =
+        container.taskQueueManager.observeAll()
+            .catch { emit(emptyList()) }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
     private val selectedTaskId = MutableStateFlow<Long?>(null)
 
     val selectedSteps: StateFlow<List<TaskStepEntity>> = selectedTaskId
@@ -120,9 +171,19 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    private val _memories = MutableStateFlow<List<MemoryEntity>>(emptyList())
+    val memories: StateFlow<List<MemoryEntity>> = _memories
+
+    private val _projectFiles = MutableStateFlow<List<ProjectFile>>(emptyList())
+    val projectFiles: StateFlow<List<ProjectFile>> = _projectFiles
+
+    private val _researchHistory = MutableStateFlow<List<ResearchEntity>>(emptyList())
+    val researchHistory: StateFlow<List<ResearchEntity>> = _researchHistory
+
     private var activeTaskJob: Job? = null
     private var taskGeneration = 0L
     private var nextMessageId = 1L
+    private var pendingImportUri: Uri? = null
 
     /**
      * Launches a background UI-state coroutine whose unexpected failure must be shown
@@ -164,7 +225,13 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                         darkTheme = prefs.darkTheme,
                         ttsEnabled = prefs.ttsEnabled,
                         responseLanguageTag = prefs.responseLanguageTag,
-                        modelId = prefs.modelId
+                        modelId = prefs.modelId,
+                        voiceIdentity = prefs.voiceIdentity,
+                        memoryEnabled = prefs.memoryEnabled,
+                        memoryLocalOnly = prefs.memoryLocalOnly,
+                        cloudSyncOptIn = prefs.cloudSyncOptIn,
+                        appAllowlist = prefs.allowedPackages,
+                        screenDurationSec = if (it.screenShareActive) it.screenDurationSec else prefs.screenShareDurationSec
                     )
                 }
             }
@@ -229,6 +296,23 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                 _uiState.update { it.copy(pendingApproval = pending) }
             }
         }
+        launchSafely {
+            container.accessibilityController.isEnabled.collect { enabled ->
+                _uiState.update { it.copy(accessibilityEnabled = enabled) }
+            }
+        }
+        // Initial local status loading (non-network).
+        refreshWakeStatus()
+        refreshProviderStatuses()
+        launchSafely {
+            container.accessibilityController.checkServiceEnabled()
+            _uiState.update {
+                it.copy(externalStatuses = container.externalToolRegistry.list())
+            }
+        }
+        refreshMemories()
+        refreshProjectFiles()
+        refreshResearchHistory()
     }
 
     fun toggleAssistant(on: Boolean) {
@@ -248,7 +332,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                 }
             } catch (e: Exception) {
                 container.stateStore.set(com.mobiagent.ai.assistant.AssistantState.ERROR)
-                _uiState.update { it.copy(assistantOn = false, statusLine = "ERROR — could not start assistant service" ) }
+                _uiState.update { it.copy(assistantOn = false, statusLine = "ERROR — could not start assistant service") }
                 return
             }
             _uiState.update { it.copy(assistantOn = true, statusLine = status) }
@@ -283,34 +367,131 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
 
     fun onScreenConsentResult(resultCode: Int, data: android.content.Intent?) {
         if (resultCode != android.app.Activity.RESULT_OK || data == null) return
-        val duration = _uiState.value.screenDurationSec
-        container.screenShareManager.startSession(
+        val duration = ScreenSharePolicy.normalizeDurationSeconds(_uiState.value.screenDurationSec)
+        container.screenUnderstandingManager.setSessionActive(true)
+        val started = container.screenShareManager.startSession(
             resultCode = resultCode,
             data = data,
             durationSec = duration,
-            onFrame = { jpeg -> container.conversationManager.onScreenFrame(jpeg) },
-            onTick = { remaining ->
-                _uiState.update { it.copy(screenShareActive = true, screenSecondsRemaining = remaining) }
-            },
+            onFrame = { jpeg -> handleScreenFrame(jpeg) },
+            onTick = { remaining -> handleScreenTick(remaining) },
             onWarning = {
                 _uiState.update { it.copy(screenWarning = true) }
             },
-            onComplete = {
-                _uiState.update { it.copy(screenShareActive = false, screenSecondsRemaining = 0, screenWarning = false) }
+            onComplete = { handleScreenComplete() },
+            onError = { message ->
+                container.screenUnderstandingManager.setSessionActive(false)
+                _uiState.update {
+                    it.copy(
+                        screenShareActive = false,
+                        screenSecondsRemaining = 0,
+                        screenWarning = false,
+                        screenNotice = message
+                    )
+                }
             }
         )
-        _uiState.update { it.copy(screenShareActive = true, screenWarning = false) }
+        if (!started) {
+            container.screenUnderstandingManager.setSessionActive(false)
+            _uiState.update { it.copy(screenNotice = "A screen-share session is already active or could not start.") }
+            return
+        }
+        _uiState.update {
+            it.copy(
+                screenShareActive = true,
+                screenWarning = false,
+                screenCurrentTotalSec = duration,
+                screenSecondsRemaining = duration,
+                screenAnalysisSummary = null,
+                screenNotice = null
+            )
+        }
+    }
+
+    private fun handleScreenFrame(jpeg: ByteArray) {
+        container.conversationManager.onScreenFrame(jpeg)
+        if (!_uiState.value.screenShareActive) return
+        if (_uiState.value.screenAnalyzing) return
+        if (!container.screenUnderstandingManager.shouldAnalyze()) return
+        val key = runCatching { container.secretStore.load(KEY_NAME)?.reveal() }.getOrNull()
+        val model = _uiState.value.modelId
+        _uiState.update { it.copy(screenAnalyzing = true) }
+        viewModelScope.launch {
+            val result = try {
+                container.screenUnderstandingManager.analyze(jpeg, key, model)
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(screenAnalyzing = false) }
+                throw e
+            } catch (e: Exception) {
+                ScreenAnalysisResult.Failure("Screen analysis failed (${e.javaClass.simpleName}).")
+            }
+            _uiState.update { state ->
+                when (result) {
+                    is ScreenAnalysisResult.Success -> state.copy(
+                        screenAnalyzing = false,
+                        screenAnalysisSummary = result.description,
+                        screenNotice = null
+                    )
+                    is ScreenAnalysisResult.Failure -> state.copy(
+                        screenAnalyzing = false,
+                        screenNotice = if (state.screenShareActive) result.message else null
+                    )
+                    is ScreenAnalysisResult.Skipped -> state.copy(screenAnalyzing = false)
+                }
+            }
+        }
+    }
+
+    private fun handleScreenTick(remaining: Int) {
+        _uiState.update {
+            it.copy(
+                screenShareActive = true,
+                screenSecondsRemaining = remaining,
+                screenWarning = remaining <= ScreenSharePolicy.WARNING_AT_SEC
+            )
+        }
+    }
+
+    private fun handleScreenComplete() {
+        container.screenUnderstandingManager.setSessionActive(false)
+        _uiState.update {
+            it.copy(
+                screenShareActive = false,
+                screenSecondsRemaining = 0,
+                screenWarning = false,
+                screenAnalyzing = false,
+                screenAnalysisSummary = null
+            )
+        }
+    }
+
+    fun extendScreenShare(newTotalSec: Int) {
+        if (newTotalSec !in ScreenSharePolicy.ALLOWED_DURATIONS) return
+        val extended = container.screenShareManager.extendSession(
+            newTotalSec = newTotalSec,
+            onTick = { remaining -> handleScreenTick(remaining) },
+            onWarning = { _uiState.update { it.copy(screenWarning = true) } },
+            onComplete = { handleScreenComplete() }
+        )
+        if (extended) {
+            _uiState.update { it.copy(screenCurrentTotalSec = newTotalSec, screenWarning = false) }
+        } else {
+            _uiState.update { it.copy(screenNotice = "Only an active session can be extended to a longer allowed duration.") }
+        }
     }
 
     fun stopScreenShare() {
         container.screenShareManager.stop()
-        _uiState.update { it.copy(screenShareActive = false, screenSecondsRemaining = 0, screenWarning = false) }
+        handleScreenComplete()
+        _uiState.update { it.copy(screenNotice = null) }
     }
 
     fun setScreenDuration(seconds: Int) {
-        val allowed = setOf(120, 300, 600)
-        val v = if (seconds in allowed) seconds else 120
+        val v = ScreenSharePolicy.normalizeDurationSeconds(seconds)
         _uiState.update { it.copy(screenDurationSec = v) }
+        savePreference("Could not save the screen-share duration.") {
+            container.prefsStore.setScreenShareDurationSec(v)
+        }
     }
 
     fun onCommandChange(text: String) {
@@ -335,6 +516,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                     statusLine = if (it.assistantOn) "READY — type or speak a command" else "Gemini key saved (encrypted)"
                 )
             }
+            refreshProviderStatuses()
             true
         } catch (e: Exception) {
             _uiState.update {
@@ -358,6 +540,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                 statusLine = if (it.assistantOn) "SETUP NEEDED — add a Gemini API key in Settings" else "OFF — assistant inactive"
             )
         }
+        refreshProviderStatuses()
     }
 
     fun testConnection() {
@@ -389,6 +572,20 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                 _uiState.update { it.copy(testing = false, connectionResult = null) }
                 throw e
             }
+        }
+    }
+
+    private fun refreshProviderStatuses() {
+        launchSafely {
+            _uiState.update {
+                it.copy(providerStatuses = container.providerManager.statuses(), externalStatuses = container.externalToolRegistry.list())
+            }
+        }
+    }
+
+    fun setFallbackProvider(providerId: String) {
+        savePreference("Could not save the fallback provider preference.") {
+            container.prefsStore.setFallbackProviderId(providerId.trim())
         }
     }
 
@@ -429,6 +626,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         }
         val model = _uiState.value.modelId
         val locale = _uiState.value.responseLanguageTag
+        val screenContext = _uiState.value.screenAnalysisSummary.orEmpty()
         _uiState.update {
             it.copy(
                 draftCommand = "",
@@ -436,6 +634,15 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                 statusLine = "THINKING — planning your request…",
                 messages = it.messages + ChatMessage(id = nextMessageId++, fromUser = true, text = text)
             )
+        }
+        // Conservative memory extraction for explicit preferences/facts in the user's own text.
+        if (_uiState.value.memoryEnabled) {
+            MemoryExtraction.extract(text)?.let { candidate ->
+                launchSafely {
+                    runCatching { container.memoryRepository.saveExtracted(candidate) }
+                    refreshMemories()
+                }
+            }
         }
         val generation = ++taskGeneration
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
@@ -447,16 +654,19 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                         apiKey = key,
                         modelId = model,
                         localeTag = locale,
+                        additionalContext = screenContext,
                         onReply = { reply ->
                             if (taskGeneration != generation) return@executeCommand
+                            val formatted = UrduVoiceIdentity.fromPreference(_uiState.value.voiceIdentity)
+                                .transformIfNeeded(reply)
                             val shouldSpeak = reply != "Stopped." &&
                                 _uiState.value.ttsEnabled &&
                                 _uiState.value.assistantOn
                             _uiState.update {
-                                it.copy(messages = it.messages + ChatMessage(id = nextMessageId++, fromUser = false, text = reply))
+                                it.copy(messages = it.messages + ChatMessage(id = nextMessageId++, fromUser = false, text = formatted))
                             }
                             if (shouldSpeak) {
-                                container.voice.speak(reply, locale)
+                                container.voice.speak(formatted, locale)
                             }
                         }
                     )
@@ -533,6 +743,11 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         container.approvals.resolve(pending.approvalId, approved = false)
     }
 
+    fun updateApprovalDraft(updatedArguments: JSONObject): Boolean {
+        val pending = _uiState.value.pendingApproval ?: return false
+        return runCatching { container.approvals.updateDraft(pending.approvalId, updatedArguments) }.getOrDefault(false)
+    }
+
     fun stopTask() {
         val wasThinking = _uiState.value.thinking
         taskGeneration++
@@ -582,11 +797,487 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun setVoiceIdentity(identity: String) {
+        val normalized = com.mobiagent.ai.data.PreferencesStore.normalizeVoiceIdentity(identity)
+        _uiState.update { it.copy(voiceIdentity = normalized) }
+        savePreference("Could not save the voice identity preference.") {
+            container.prefsStore.setVoiceIdentity(normalized)
+        }
+    }
+
+    fun setMemoryEnabled(enabled: Boolean) {
+        savePreference("Could not save the memory preference.") {
+            container.prefsStore.setMemoryEnabled(enabled)
+        }
+    }
+
+    fun setMemoryLocalOnly(localOnly: Boolean) {
+        savePreference("Could not save the local-only preference.") {
+            container.prefsStore.setMemoryLocalOnly(localOnly)
+        }
+    }
+
     fun setModelId(modelId: String) {
         savePreference("Could not save the model preference. Please try again.") {
             container.prefsStore.setModelId(modelId.trim())
         }
     }
+
+    fun setAppAllowlist(packages: Set<String>) {
+        savePreference("Could not save the app allowlist.") {
+            container.prefsStore.setAppAllowlist(packages.joinToString(","))
+        }
+    }
+
+    // --- Memory ---
+
+    fun refreshMemories(query: String = "") {
+        launchSafely(
+            onError = { _uiState.update { it.copy(memoryNotice = "Could not load memory.") } }
+        ) {
+            val list = if (query.isBlank()) container.memoryRepository.all() else container.memoryRepository.search(query)
+            _memories.value = list
+        }
+    }
+
+    fun addMemory(category: String, content: String, pinned: Boolean = false) {
+        val clean = content.trim()
+        if (clean.isEmpty()) return
+        launchSafely(
+            onError = { _uiState.update { it.copy(memoryNotice = "Could not save memory.") } }
+        ) {
+            val id = container.memoryRepository.save(
+                category = category.trim().ifBlank { "fact" },
+                content = clean,
+                sensitivity = com.mobiagent.ai.memory.MemoryPolicy.classifySensitivity(clean),
+                source = "manual",
+                confidence = 1f,
+                pinned = pinned
+            )
+            _uiState.update {
+                it.copy(
+                    memoryNotice = if (id != null) {
+                        "Saved encrypted local memory."
+                    } else {
+                        "Not saved: empty, too long, or credential-like content is rejected."
+                    }
+                )
+            }
+            _memories.value = container.memoryRepository.all()
+        }
+    }
+
+    fun updateMemory(id: Long, content: String) {
+        launchSafely(
+            onError = { _uiState.update { it.copy(memoryNotice = "Could not update memory.") } }
+        ) {
+            val ok = container.memoryRepository.updateContent(id, content)
+            _uiState.update {
+                it.copy(memoryNotice = if (ok) "Memory updated." else "Update rejected (empty, too long, or credential-like).")
+            }
+            _memories.value = container.memoryRepository.all()
+        }
+    }
+
+    fun setMemoryPinned(memory: MemoryEntity, pinned: Boolean) {
+        launchSafely(
+            onError = { _uiState.update { it.copy(memoryNotice = "Could not change pin.") } }
+        ) {
+            container.memoryRepository.setPinned(memory.id, pinned)
+            _memories.value = container.memoryRepository.all()
+        }
+    }
+
+    fun deleteMemory(id: Long) {
+        launchSafely(
+            onError = { _uiState.update { it.copy(memoryNotice = "Could not delete memory.") } }
+        ) {
+            container.memoryRepository.delete(id)
+            _memories.value = container.memoryRepository.all()
+        }
+    }
+
+    fun exportMemoriesToUri(uri: Uri) {
+        launchSafely(
+            onError = { _uiState.update { it.copy(memoryNotice = "Could not export memory.") } }
+        ) {
+            val json = container.memoryRepository.exportJson()
+            withContext(Dispatchers.IO) {
+                getApplication<Application>().contentResolver.openOutputStream(uri, "w")?.use { out ->
+                    out.write(json.toByteArray(Charsets.UTF_8))
+                } ?: throw IllegalStateException("Could not open export destination")
+            }
+            _uiState.update { it.copy(memoryNotice = "Exported memory JSON (contains readable memory content).") }
+        }
+    }
+
+    // --- Project workspace ---
+
+    fun refreshProjectFiles() {
+        launchSafely(
+            onError = { _uiState.update { it.copy(projectMessage = "Could not load project files.") } }
+        ) {
+            _projectFiles.value = container.projectBuilder.listFiles()
+        }
+    }
+
+    fun createProjectFile(path: String, content: String) {
+        launchSafely(
+            onError = { _uiState.update { it.copy(projectMessage = "Could not save project file.") } }
+        ) {
+            val ok = container.projectBuilder.createFile(path, content)
+            _uiState.update {
+                it.copy(projectMessage = if (ok) "Saved project file: $path" else "Rejected: invalid path/content or write failed.")
+            }
+            _projectFiles.value = container.projectBuilder.listFiles()
+        }
+    }
+
+    fun deleteProjectFile(path: String) {
+        launchSafely(
+            onError = { _uiState.update { it.copy(projectMessage = "Could not delete project file.") } }
+        ) {
+            val ok = container.projectBuilder.deleteFile(path)
+            _uiState.update { it.copy(projectMessage = if (ok) "Deleted $path" else "Could not delete $path") }
+            _projectFiles.value = container.projectBuilder.listFiles()
+        }
+    }
+
+    fun startProjectExport(uri: Uri) {
+        launchSafely(
+            onError = { _uiState.update { it.copy(projectMessage = "Could not export project.") } }
+        ) {
+            val ok = container.projectBuilder.exportToUri(uri)
+            _uiState.update {
+                it.copy(projectMessage = if (ok) "Project exported to ZIP." else "Export failed: workspace empty, unsafe path, or write error.")
+            }
+        }
+    }
+
+    fun importProject(uri: Uri, overwriteExisting: Boolean = false) {
+        launchSafely(
+            onError = { _uiState.update { it.copy(projectMessage = "Could not import project.") } }
+        ) {
+            val result = container.projectBuilder.importFromUri(uri, overwriteExisting)
+            if (result.requiresOverwriteConfirmation) {
+                pendingImportUri = uri
+                _uiState.update {
+                    it.copy(
+                        projectImportNeedsOverwrite = true,
+                        projectMessage = result.error ?: "Existing files conflict. Confirm overwrite to continue."
+                    )
+                }
+            } else {
+                pendingImportUri = null
+                _uiState.update {
+                    it.copy(
+                        projectImportNeedsOverwrite = false,
+                        projectMessage = when {
+                            result.success -> "Imported and verified ${result.imported} file(s)."
+                            else -> result.error ?: "Import failed."
+                        }
+                    )
+                }
+            }
+            _projectFiles.value = container.projectBuilder.listFiles()
+        }
+    }
+
+    fun confirmProjectImportOverwrite() {
+        val uri = pendingImportUri ?: return
+        pendingImportUri = null
+        _uiState.update { it.copy(projectImportNeedsOverwrite = false) }
+        importProject(uri, overwriteExisting = true)
+    }
+
+    fun cancelProjectImportOverwrite() {
+        pendingImportUri = null
+        _uiState.update { it.copy(projectImportNeedsOverwrite = false, projectMessage = "Import canceled; no files were overwritten.") }
+    }
+
+    // --- Research ---
+
+    fun refreshResearchHistory() {
+        launchSafely(
+            onError = { _uiState.update { it.copy(dataNotice = "Could not load research history.") } }
+        ) {
+            _researchHistory.value = container.researchRepository.recent()
+        }
+    }
+
+    fun runResearch(query: String) {
+        val clean = query.trim()
+        if (clean.isEmpty()) return
+        _uiState.update { it.copy(researchBusy = true, researchSummary = "Searching…") }
+        launchSafely(
+            onError = {
+                _uiState.update { it.copy(researchBusy = false, researchSummary = "Research failed: could not complete search.") }
+            }
+        ) {
+            when (val result = container.researchEngine.search(clean)) {
+                is ResearchEngine.ResearchSearchResult.Success -> {
+                    val summary = ResearchSummarizer.summarize(clean, result.results)
+                    runCatching { container.researchRepository.saveAll(clean, summary.citations) }
+                    _researchHistory.value = container.researchRepository.recent()
+                    _uiState.update { it.copy(researchBusy = false, researchSummary = summary.summaryText) }
+                }
+                is ResearchEngine.ResearchSearchResult.Failure -> {
+                    _uiState.update { it.copy(researchBusy = false, researchSummary = "No results: ${result.error}") }
+                }
+            }
+        }
+    }
+
+    // --- Multi-agent orchestration ---
+
+    fun runOrchestrator(goal: String) {
+        val clean = goal.trim()
+        if (clean.isEmpty() || _uiState.value.orchestratorRunning) return
+        val key = runCatching { container.secretStore.load(KEY_NAME)?.reveal() }.getOrNull()
+        if (key.isNullOrBlank()) {
+            _uiState.update { it.copy(orchestratorReport = "Add a Gemini API key in Settings first. No agents were invoked.") }
+            return
+        }
+        val model = _uiState.value.modelId
+        _uiState.update { it.copy(orchestratorRunning = true, orchestratorReport = "Planning and executing multi-agent workflow…") }
+        launchSafely(
+            onError = { error ->
+                _uiState.update {
+                    it.copy(orchestratorRunning = false, orchestratorReport = "Orchestration failed: ${readableFailure(error)}")
+                }
+            }
+        ) {
+            val report = container.agentOrchestrator.runWorkflow(goal = clean, apiKey = key, modelId = model)
+            _uiState.update { it.copy(orchestratorRunning = false, orchestratorReport = report.summary()) }
+        }
+    }
+
+    // --- Persistent task queue ---
+
+    fun enqueueTask(goal: String) {
+        val clean = goal.trim()
+        if (clean.isEmpty()) return
+        launchSafely(
+            onError = { _uiState.update { it.copy(queueNotice = "Could not enqueue task.") } }
+        ) {
+            val outcome = container.taskQueueManager.enqueue(clean)
+            _uiState.update {
+                it.copy(
+                    queueNotice = when {
+                        outcome == null -> "Task rejected (empty or too long)."
+                        outcome.duplicate -> "Duplicate active task detected — not queued again (id=${outcome.id})."
+                        else -> "Queued task #${outcome.id}. It will retry with backoff on recoverable failure."
+                    }
+                )
+            }
+        }
+    }
+
+    fun runNextQueuedTask() {
+        if (_uiState.value.thinking) {
+            _uiState.update { it.copy(queueNotice = "Finish or stop the current command first.") }
+            return
+        }
+        val key = runCatching { container.secretStore.load(KEY_NAME)?.reveal() }.getOrNull()
+        if (key.isNullOrBlank()) {
+            _uiState.update { it.copy(queueNotice = "Add a Gemini API key first; queued task was not executed.") }
+            return
+        }
+        val model = _uiState.value.modelId
+        val locale = _uiState.value.responseLanguageTag
+        _uiState.update { it.copy(thinking = true, queueNotice = "Running next due queued task…") }
+        val generation = ++taskGeneration
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val outcome: QueueExecutionOutcome? = container.taskQueueManager.executeNext { task ->
+                    val status = container.engine.executeCommand(
+                        command = task.goal,
+                        provider = container.provider,
+                        apiKey = key,
+                        modelId = model,
+                        localeTag = locale,
+                        onReply = { reply ->
+                            if (taskGeneration != generation) return@executeCommand
+                            val formatted = UrduVoiceIdentity.fromPreference(_uiState.value.voiceIdentity)
+                                .transformIfNeeded(reply)
+                            _uiState.update {
+                                it.copy(messages = it.messages + ChatMessage(id = nextMessageId++, fromUser = false, text = formatted))
+                            }
+                            if (_uiState.value.ttsEnabled && _uiState.value.assistantOn) {
+                                container.voice.speak(formatted, locale)
+                            }
+                        }
+                    )
+                    if (status == com.mobiagent.ai.data.TaskStatus.SUCCEEDED) {
+                        TaskQueueExecution(success = true, summary = "Completed by agent engine")
+                    } else {
+                        TaskQueueExecution(success = false, error = "Agent task ended with status $status")
+                    }
+                }
+                val notice = when {
+                    outcome == null -> "No due queued task was available."
+                    outcome.status == com.mobiagent.ai.tasks.TaskEntity.STATUS_COMPLETED -> "Queued task #${outcome.taskId} completed."
+                    outcome.status == com.mobiagent.ai.tasks.TaskEntity.STATUS_QUEUED -> "Task #${outcome.taskId} failed attempt ${outcome.attempts} and was re-queued with backoff."
+                    outcome.status == com.mobiagent.ai.tasks.TaskEntity.STATUS_CANCELLED -> "Task #${outcome.taskId} was canceled."
+                    else -> "Task #${outcome.taskId} ended with status ${outcome.status}${outcome.error?.let { ": $it" }.orEmpty()}"
+                }
+                _uiState.update { it.copy(queueNotice = notice) }
+            } finally {
+                if (taskGeneration == generation) {
+                    activeTaskJob = null
+                    _uiState.update {
+                        it.copy(
+                            thinking = false,
+                            statusLine = if (it.assistantOn) "READY — type or speak a command" else "OFF — assistant inactive"
+                        )
+                    }
+                }
+            }
+        }
+        activeTaskJob = job
+        job.start()
+    }
+
+    fun cancelQueuedTask(id: Long) {
+        launchSafely {
+            val ok = container.taskQueueManager.cancel(id)
+            _uiState.update { it.copy(queueNotice = if (ok) "Canceled queued task #$id." else "Task #$id could not be canceled.") }
+        }
+    }
+
+    fun clearQueue() {
+        launchSafely {
+            container.taskQueueManager.clearAll()
+            _uiState.update { it.copy(queueNotice = "Cleared persistent queue history.") }
+        }
+    }
+
+    // --- Wake word provisioning ---
+
+    private fun refreshWakeStatus() {
+        val installed = runCatching { WakeWordModelProvisioner.isInstalled(getApplication()) }.getOrDefault(false)
+        _uiState.update { it.copy(wakeModelInstalled = installed) }
+    }
+
+    fun provisionWakeModel() {
+        if (_uiState.value.wakeModelBusy) return
+        _uiState.update {
+            it.copy(
+                wakeModelBusy = true,
+                wakeModelProgress = "Starting download…",
+                wakeModelMessage = null
+            )
+        }
+        launchSafely(
+            onError = { error ->
+                _uiState.update {
+                    it.copy(
+                        wakeModelBusy = false,
+                        wakeModelProgress = "",
+                        wakeModelMessage = "Provisioning failed: ${readableFailure(error)}"
+                    )
+                }
+            }
+        ) {
+            val downloader = WakeWordModelDownloader(getApplication())
+            val result = downloader.provision { downloaded, total ->
+                val pct = if (total > 0) (downloaded * 100 / total).coerceIn(0, 100) else 0
+                _uiState.update {
+                    it.copy(wakeModelProgress = "$pct% (${downloaded / 1024} / ${total / 1024} KB)")
+                }
+            }
+            _uiState.update {
+                when (result) {
+                    is WakeWordModelProvisioner.ProvisionResult.Success -> it.copy(
+                        wakeModelBusy = false,
+                        wakeModelInstalled = true,
+                        wakeModelProgress = "",
+                        wakeModelMessage = "Model verified and installed. Restart Assistant ON to use offline Vosk wake word."
+                    )
+                    is WakeWordModelProvisioner.ProvisionResult.Failure -> it.copy(
+                        wakeModelBusy = false,
+                        wakeModelInstalled = WakeWordModelProvisioner.isInstalled(getApplication()),
+                        wakeModelProgress = "",
+                        wakeModelMessage = result.message
+                    )
+                }
+            }
+        }
+    }
+
+    fun removeWakeModel() {
+        launchSafely(
+            onError = { _uiState.update { it.copy(wakeModelMessage = "Could not remove wake-word model.") } }
+        ) {
+            val ok = withContext(Dispatchers.IO) {
+                val dir = WakeWordModelProvisioner.modelDir(getApplication())
+                runCatching { if (dir.exists()) dir.deleteRecursively() else true }.getOrDefault(false)
+            }
+            val installed = WakeWordModelProvisioner.isInstalled(getApplication())
+            _uiState.update {
+                it.copy(
+                    wakeModelInstalled = installed,
+                    wakeModelMessage = if (ok && !installed) "Optional wake-word model removed." else "Could not remove model files."
+                )
+            }
+        }
+    }
+
+    // --- Accessibility ---
+
+    fun refreshAccessibilityStatus() {
+        launchSafely {
+            container.accessibilityController.checkServiceEnabled()
+        }
+    }
+
+    fun openAccessibilitySettings() {
+        container.accessibilityController.openAccessibilitySettings()
+    }
+
+    // --- Performance / storage ---
+
+    fun refreshPerformance() {
+        if (_uiState.value.performanceBusy) return
+        _uiState.update { it.copy(performanceBusy = true) }
+        launchSafely(
+            onError = { error ->
+                _uiState.update {
+                    it.copy(performanceBusy = false, performanceReport = "Measurement failed (${error.javaClass.simpleName}).")
+                }
+            }
+        ) {
+            val report = withContext(Dispatchers.IO) { container.performanceMonitor.report() }
+            _uiState.update { it.copy(performanceBusy = false, performanceReport = report) }
+        }
+    }
+
+    fun clearAppCache() {
+        if (_uiState.value.performanceBusy) return
+        _uiState.update { it.copy(performanceBusy = true) }
+        launchSafely(
+            onError = { error ->
+                _uiState.update {
+                    it.copy(performanceBusy = false, lastCacheFreed = "Cache clear failed (${error.javaClass.simpleName}).")
+                }
+            }
+        ) {
+            val (freed, report) = withContext(Dispatchers.IO) {
+                val bytes = container.performanceMonitor.clearCache()
+                bytes to container.performanceMonitor.report()
+            }
+            val formatted = com.mobiagent.ai.performance.PerformanceFormat.formatBytes(freed)
+            _uiState.update {
+                it.copy(
+                    performanceBusy = false,
+                    performanceReport = report,
+                    lastCacheFreed = "Freed $formatted from app cache. Databases, memory, projects and wake model were not touched."
+                )
+            }
+        }
+    }
+
+    // --- History / clear ---
 
     fun selectTask(taskId: Long?) {
         selectedTaskId.value = taskId
@@ -638,6 +1329,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         container.approvals.cancelPending()
         container.voice.cancelListening()
         container.voice.stopSpeaking()
+        stopScreenShare()
         launchSafely(
             onError = {
                 _uiState.update {
@@ -650,10 +1342,24 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         ) {
             withContext(Dispatchers.IO) {
                 container.db.clearAllTables()
+                container.memoryRepository.deleteAll()
+                container.researchRepository.clearAll()
+                container.projectBuilder.clearAll()
+                container.taskQueueManager.clearAll()
+                runCatching {
+                    WakeWordModelProvisioner.modelDir(getApplication()).deleteRecursively()
+                }
+                runCatching {
+                    getApplication<Application>().getSharedPreferences("mobiagent_send_guard", android.content.Context.MODE_PRIVATE)
+                        .edit().clear().commit()
+                }
             }
             container.secretStore.deleteAll()
             container.prefsStore.clear()
             selectedTaskId.value = null
+            _memories.value = emptyList()
+            _projectFiles.value = emptyList()
+            _researchHistory.value = emptyList()
             _uiState.update {
                 it.copy(
                     assistantOn = false,
@@ -670,10 +1376,27 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                     darkTheme = true,
                     ttsEnabled = true,
                     responseLanguageTag = "en-US",
+                    voiceIdentity = "neutral",
                     modelId = "gemini-3.5-flash-lite",
+                    memoryEnabled = true,
+                    memoryLocalOnly = true,
+                    cloudSyncOptIn = false,
+                    appAllowlist = emptySet(),
+                    wakeModelInstalled = false,
+                    wakeModelMessage = null,
+                    screenAnalysisSummary = null,
+                    screenNotice = null,
+                    projectMessage = null,
+                    researchSummary = null,
+                    orchestratorReport = null,
+                    queueNotice = null,
+                    memoryNotice = null,
+                    performanceReport = "Tap Refresh to measure current memory, storage and battery.",
+                    lastCacheFreed = null,
                     statusLine = "OFF — all local app data cleared"
                 )
             }
+            refreshProviderStatuses()
         }
     }
 

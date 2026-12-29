@@ -10,136 +10,108 @@ import org.json.JSONObject
 import org.vosk.Model
 import org.vosk.Recognizer
 import java.io.File
-import java.io.FileOutputStream
-import java.util.zip.ZipInputStream
+import java.util.concurrent.atomic.AtomicBoolean
 
+/**
+ * Offline local wake-word engine backed by Vosk and the openly licensed
+ * vosk-model-small-en-us-0.15 model (Apache 2.0). The model is provisioned explicitly
+ * by the user via WakeWordModelProvisioner and verified before loading.
+ */
 class VoskWakeWordEngine(
     private val context: Context,
     private val wakePhrase: String = "hey mobi",
-    private val modelAssetDir: String = "vosk-model-small-en-us-0.15"
+    private val modelDir: File = WakeWordModelProvisioner.modelDir(context)
 ) : LocalWakeWordEngine {
 
-    @Volatile
-    private var running = false
+    private val running = AtomicBoolean(false)
+    private val wakeDelivered = AtomicBoolean(false)
     private var thread: Thread? = null
-
-    override val isRunning: Boolean get() = running
-
+    @Volatile private var recorder: AudioRecord? = null
     private val sampleRate = 16000
 
+    override val isRunning: Boolean get() = running.get()
+
     override fun start(onWake: (String) -> Unit) {
-        if (running) return
+        if (running.get()) return
         if (ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
         ) {
             throw SecurityException("RECORD_AUDIO permission required for wake word")
         }
-        running = true
+        if (!WakeWordModelProvisioner.isModelDirectoryValid(modelDir)) {
+            throw IllegalStateException("Vosk wake-word model is not installed or incomplete")
+        }
+        running.set(true)
+        wakeDelivered.set(false)
         thread = Thread {
-            runLoop(onWake)
-        }.apply { isDaemon = true; start() }
+            var model: Model? = null
+            var recognizer: Recognizer? = null
+            var record: AudioRecord? = null
+            try {
+                model = Model(modelDir.absolutePath)
+                recognizer = Recognizer(model, sampleRate.toFloat())
+                val minBuffer = AudioRecord.getMinBufferSize(
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                )
+                if (minBuffer <= 0) {
+                    running.set(false)
+                    return@Thread
+                }
+                record = AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuffer * 2
+                )
+                if (record.state != AudioRecord.STATE_INITIALIZED) {
+                    running.set(false)
+                    return@Thread
+                }
+                recorder = record
+                record.startRecording()
+                val buffer = ByteArray(maxOf(4096, minBuffer))
+                while (running.get()) {
+                    val read = record.read(buffer, 0, buffer.size)
+                    if (read < 0) break
+                    if (read == 0) continue
+                    val partialOrFinal = if (recognizer.acceptWaveForm(buffer, read)) {
+                        runCatching { JSONObject(recognizer.result).optString("text") }.getOrDefault("")
+                    } else {
+                        runCatching { JSONObject(recognizer.partialResult).optString("partial") }.getOrDefault("")
+                    }
+                    if (WakeWordMatcher.matches(partialOrFinal, wakePhrase)) {
+                        if (wakeDelivered.compareAndSet(false, true)) {
+                            onWake(partialOrFinal)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                running.set(false)
+            } finally {
+                runCatching { record?.stop() }
+                runCatching { record?.release() }
+                recorder = null
+                runCatching { recognizer?.close() }
+                runCatching { model?.close() }
+            }
+        }.apply {
+            name = "mobiagent-vosk-wake"
+            isDaemon = true
+            start()
+        }
     }
 
     override fun stop() {
-        running = false
-        thread?.join(1000)
+        running.set(false)
+        runCatching { recorder?.stop() }
+        thread?.let { t ->
+            runCatching { t.join(1200) }
+        }
         thread = null
-    }
-
-    private fun runLoop(onWake: (String) -> Unit) {
-        val modelDir = ensureModel()
-        val model = try {
-            Model(modelDir.absolutePath)
-        } catch (e: Exception) {
-            running = false
-            return
-        }
-        val recognizer = Recognizer(model, sampleRate.toFloat())
-        val minBuffer = AudioRecord.getMinBufferSize(
-            sampleRate,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        )
-        val recorder = AudioRecord(
-            MediaRecorder.AudioSource.MIC,
-            sampleRate,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            minBuffer * 2
-        )
-        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-            running = false
-            recorder.release()
-            model.close()
-            return
-        }
-        recorder.startRecording()
-        val buffer = ShortArray(minBuffer)
-        try {
-            while (running) {
-                val read = recorder.read(buffer, 0, buffer.size)
-                if (read > 0) {
-                    val bytes = ByteArray(read * 2)
-                    var i = 0
-                    var j = 0
-                    while (i < read) {
-                        val s = buffer[i].toInt()
-                        bytes[j] = (s and 0xFF).toByte()
-                        bytes[j + 1] = ((s shr 8) and 0xFF).toByte()
-                        i++
-                        j += 2
-                    }
-                    val accepted = recognizer.acceptWaveForm(bytes, bytes.size)
-                    val text = if (accepted) {
-                        JSONObject(recognizer.result).optString("text")
-                    } else {
-                        JSONObject(recognizer.partialResult).optString("partial")
-                    }
-                    if (text.isNotBlank() && text.lowercase().contains(wakePhrase.lowercase())) {
-                        onWake(text)
-                        recognizer.reset()
-                        Thread.sleep(500)
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            // Surface via state machine elsewhere; keep loop safe.
-        } finally {
-            runCatching { recorder.stop() }
-            recorder.release()
-            runCatching { recognizer.close() }
-            runCatching { model.close() }
-            running = false
-        }
-    }
-
-    private fun ensureModel(): File {
-        val target = File(context.filesDir, modelAssetDir)
-        if (target.exists() && target.isDirectory && target.list()?.isNotEmpty() == true) {
-            return target
-        }
-        // Extract from assets if present.
-        target.mkdirs()
-        val assetManager = context.assets
-        val assetPath = modelAssetDir + ".zip"
-        runCatching {
-            assetManager.open(assetPath).use { input ->
-                ZipInputStream(input).use { zip ->
-                    var entry = zip.nextEntry
-                    while (entry != null) {
-                        val outFile = File(target, entry.name)
-                        if (entry.isDirectory) {
-                            outFile.mkdirs()
-                        } else {
-                            outFile.parentFile?.mkdirs()
-                            FileOutputStream(outFile).use { out -> zip.copyTo(out) }
-                        }
-                        zip.closeEntry()
-                        entry = zip.nextEntry
-                    }
-                }
-            }
-        }
-        return target
+        recorder = null
+        wakeDelivered.set(false)
     }
 }

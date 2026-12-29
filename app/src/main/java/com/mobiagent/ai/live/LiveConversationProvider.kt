@@ -5,7 +5,7 @@ import kotlinx.coroutines.flow.SharedFlow
 
 data class LiveConfig(
     val apiKey: String,
-    val modelId: String = "gemini-live-1",
+    val modelId: String = "gemini-2.0-flash-live-001",
     val responseModalities: List<String> = listOf("AUDIO"),
     val languageCode: String? = "en-US",
     val voiceName: String = "Kore",

@@ -19,11 +19,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -31,19 +31,18 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.mobiagent.ai.apps.AppCatalog
 import com.mobiagent.ai.data.PreferencesStore
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
+import com.mobiagent.ai.wake.WakeWordModelProvisioner
 
 @Composable
 fun SettingsScreen(
@@ -53,13 +52,18 @@ fun SettingsScreen(
     appCatalog: AppCatalog
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     var keyInput by remember { mutableStateOf("") }
     var modelInput by remember(ui.modelId) { mutableStateOf(ui.modelId) }
     var showDeleteAllConfirm by remember { mutableStateOf(false) }
     var settingsLaunchError by remember { mutableStateOf<String?>(null) }
     var screenDuration by remember(ui.screenDurationSec) { mutableStateOf(ui.screenDurationSec) }
-    var voiceIdentity by remember { mutableStateOf("neutral") }
+    var voiceIdentity by remember(ui.voiceIdentity) { mutableStateOf(ui.voiceIdentity) }
+    var allowlist by remember(ui.appAllowlist) { mutableStateOf(ui.appAllowlist) }
+    val apps = remember { appCatalog.listLaunchable() }
+    val micGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    val notificationsGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+    } else true
 
     Column(
         modifier = Modifier
@@ -70,14 +74,10 @@ fun SettingsScreen(
     ) {
         Text("Settings", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
         ui.dataNotice?.let { notice ->
-            Text(
-                notice,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error
-            )
+            Text(notice, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
         }
 
-        // AI Provider
+        // AI Provider & capability matrix
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("AI Provider — Google Gemini", style = MaterialTheme.typography.titleMedium)
@@ -96,11 +96,7 @@ fun SettingsScreen(
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Button(
-                        onClick = {
-                            if (viewModel.saveApiKey(keyInput)) {
-                                keyInput = ""
-                            }
-                        },
+                        onClick = { if (viewModel.saveApiKey(keyInput)) keyInput = "" },
                         enabled = keyInput.isNotBlank()
                     ) { Text("Save key") }
                     OutlinedButton(
@@ -129,6 +125,21 @@ fun SettingsScreen(
                     onClick = { viewModel.setModelId(modelInput.trim()) },
                     enabled = modelInput.trim().isNotBlank() && modelInput.trim() != ui.modelId
                 ) { Text("Save model") }
+                Text("Provider capability matrix & status", style = MaterialTheme.typography.labelLarge)
+                if (ui.providerStatuses.isEmpty()) {
+                    Text("No provider status loaded.", style = MaterialTheme.typography.bodySmall)
+                } else {
+                    ui.providerStatuses.forEach { status ->
+                        Text("• ${status.summary()}", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                Text(
+                    "Fallback order uses only providers whose adapter is implemented and whose key is configured. " +
+                        "Only Google Gemini has an implemented adapter in this build; auth/invalid-request errors never silently fall back. " +
+                        "Provider changes never erase local memory, projects, or tasks.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 Text(
                     "The key never appears in logs or source; it is stored encrypted in app-private storage. Like any client-side key, it can be extracted on a compromised device. Provider data terms: https://ai.google.dev/gemini-api/terms",
                     style = MaterialTheme.typography.bodySmall,
@@ -147,43 +158,27 @@ fun SettingsScreen(
                 }
                 Text("Assistant voice identity", style = MaterialTheme.typography.labelLarge)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = voiceIdentity == "neutral",
-                        onClick = { voiceIdentity = "neutral" },
-                        label = { Text("Neutral") }
-                    )
-                    FilterChip(
-                        selected = voiceIdentity == "masculine",
-                        onClick = { voiceIdentity = "masculine" },
-                        label = { Text("Masculine") }
-                    )
-                    FilterChip(
-                        selected = voiceIdentity == "feminine",
-                        onClick = { voiceIdentity = "feminine" },
-                        label = { Text("Feminine") }
-                    )
+                    FilterChip(selected = voiceIdentity == "neutral", onClick = { voiceIdentity = "neutral" }, label = { Text("Neutral") })
+                    FilterChip(selected = voiceIdentity == "masculine", onClick = { voiceIdentity = "masculine" }, label = { Text("Masculine") })
+                    FilterChip(selected = voiceIdentity == "feminine", onClick = { voiceIdentity = "feminine" }, label = { Text("Feminine") })
                 }
                 Text(
-                    "Applied to Urdu grammatical agreement in generated responses.",
+                    "Applied to Urdu grammatical agreement in generated chat text and spoken replies.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                Button(
+                    onClick = { viewModel.setVoiceIdentity(voiceIdentity) },
+                    enabled = voiceIdentity != ui.voiceIdentity
+                ) { Text(if (voiceIdentity == ui.voiceIdentity) "Voice identity saved" else "Save voice identity") }
                 Spacer(Modifier.height(4.dp))
                 Text("Command and response language", style = MaterialTheme.typography.labelLarge)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = ui.responseLanguageTag == "en-US",
-                        onClick = { viewModel.setLanguage("en-US") },
-                        label = { Text("English (US)") }
-                    )
-                    FilterChip(
-                        selected = ui.responseLanguageTag == "ur-PK",
-                        onClick = { viewModel.setLanguage("ur-PK") },
-                        label = { Text("اردو (PK)") }
-                    )
+                    FilterChip(selected = ui.responseLanguageTag == "en-US", onClick = { viewModel.setLanguage("en-US") }, label = { Text("English (US)") })
+                    FilterChip(selected = ui.responseLanguageTag == "ur-PK", onClick = { viewModel.setLanguage("ur-PK") }, label = { Text("اردو (PK)") })
                 }
                 Text(
-                    "Voice output depends on the device TTS engine. If the selected language voice is missing, text is shown and a fallback English voice is used where available.",
+                    "Voice output depends on the device TTS engine. If the selected language voice is missing, text is shown and a fallback voice is used where available.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -191,16 +186,74 @@ fun SettingsScreen(
                     Text("Dark theme", modifier = Modifier.weight(1f))
                     Switch(checked = ui.darkTheme, onCheckedChange = viewModel::setDarkTheme)
                 }
-                Button(
-                    onClick = {
-                        scope.launch {
-                            runCatching {
-                                prefsStore.setVoiceIdentity(voiceIdentity)
-                            }
-                        }
-                    },
-                    enabled = voiceIdentity != "neutral"
-                ) { Text("Save voice identity") }
+            }
+        }
+
+        // Wake word model provisioning
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Wake Word (\"Hey Mobi\")", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Model: ${WakeWordModelProvisioner.SPEC.name} · license ${WakeWordModelProvisioner.SPEC.licenseName} — not bundled in APK",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text(
+                    "Source: ${WakeWordModelProvisioner.SPEC.url}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    "Expected size: ${WakeWordModelProvisioner.SPEC.sizeBytes / (1024 * 1024)} MB · SHA-256 ${WakeWordModelProvisioner.SPEC.expectedSha256.take(16)}… · MD5 ${WakeWordModelProvisioner.SPEC.expectedMd5}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    if (ui.wakeModelInstalled) "Status: installed locally (offline Vosk wake word)"
+                    else "Status: not installed — platform SpeechRecognizer fallback (may require network/Google speech service)",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                if (ui.wakeModelBusy) {
+                    Text("Downloading & verifying: ${ui.wakeModelProgress}", style = MaterialTheme.typography.bodySmall)
+                }
+                ui.wakeModelMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.tertiary) }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = viewModel::provisionWakeModel,
+                        enabled = !ui.wakeModelBusy
+                    ) { Text(if (ui.wakeModelInstalled) "Re-verify / reinstall model" else "Download & install model") }
+                    if (ui.wakeModelInstalled) {
+                        OutlinedButton(onClick = viewModel::removeWakeModel, enabled = !ui.wakeModelBusy) { Text("Remove model") }
+                    }
+                }
+                Text(
+                    "Provisioning is user-initiated: free-space check → download → MD5/SHA-256 verification → safe ZIP extraction. " +
+                        "The microphone is owned only by the active wake engine or conversation session, never both.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
+        // Accessibility
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Android App Control & Accessibility", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Accessibility service: ${if (ui.accessibilityEnabled) "ENABLED" else "disabled"}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    "Accessibility is a system-wide Android toggle; MobiAgent additionally restricts actions to its app allowlist and blocks banking/payment/credential apps. " +
+                        "Available actions: read visible text, find/tap, type into a field, scroll, back. Taps and text entry require approval.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = viewModel::openAccessibilitySettings) { Text("Open Accessibility Settings") }
+                    OutlinedButton(onClick = viewModel::refreshAccessibilityStatus) { Text("Refresh status") }
+                }
             }
         }
 
@@ -209,39 +262,30 @@ fun SettingsScreen(
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Screen Sharing", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "Screen sharing is separate from the voice assistant, requires explicit Android consent each time, "
-                    + "and stops automatically when the timer expires.",
+                    "Screen sharing is separate from the voice assistant, requires explicit Android consent each time, " +
+                        "warns at 15 seconds and stops automatically when the timer expires.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Spacer(Modifier.height(8.dp))
                 Text("Default duration", style = MaterialTheme.typography.labelLarge)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf(120 to "2 min", 300 to "5 min", 600 to "10 min").forEach { (sec, label) ->
                         FilterChip(
                             selected = screenDuration == sec,
                             onClick = { screenDuration = sec },
-                            label = { Text(label) },
-                            modifier = Modifier.padding(end = 8.dp)
+                            label = { Text(label) }
                         )
                     }
                 }
                 Button(
-                    onClick = {
-                        scope.launch {
-                            runCatching {
-                                prefsStore.setScreenShareDurationSec(screenDuration)
-                                viewModel.setScreenDuration(screenDuration)
-                            }
-                        }
-                    }
+                    onClick = { viewModel.setScreenDuration(screenDuration) },
+                    enabled = screenDuration != ui.screenDurationSec
                 ) { Text("Save screen-share duration") }
             }
         }
 
         // Permissions
         Card(modifier = Modifier.fillMaxWidth()) {
-            val micGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Permissions", style = MaterialTheme.typography.titleMedium)
                 Text(
@@ -249,7 +293,15 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.bodySmall
                 )
                 Text(
-                    "Speech recognition available: ${if (ui.sttAvailable) "yes" else "no (use text input)"}. No accessibility, screen capture, contacts, or location permissions are requested by default.",
+                    "Notifications: ${if (notificationsGranted) "granted" else "not granted"} — used for foreground status and task completion.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text(
+                    "Accessibility service: ${if (ui.accessibilityEnabled) "enabled" else "disabled"} — required only for on-screen app actions.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text(
+                    "Speech recognition available: ${if (ui.sttAvailable) "yes" else "no (use text input)"}. No contacts or location permissions are requested.",
                     style = MaterialTheme.typography.bodySmall
                 )
                 OutlinedButton(onClick = {
@@ -265,11 +317,7 @@ fun SettingsScreen(
                     }
                 }) { Text("Open Android app settings") }
                 settingsLaunchError?.let { message ->
-                    Text(
-                        message,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
-                    )
+                    Text(message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                 }
             }
         }
@@ -283,22 +331,11 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Spacer(Modifier.height(8.dp))
-                val allowlistPrefs = remember {
-                    mutableStateOf(
-                        runCatching { kotlinx.coroutines.runBlocking { prefsStore.prefs.first().appAllowlist } }
-                            .getOrDefault("")
-                            .split(",")
-                            .filter { it.isNotBlank() }
-                            .toMutableSet()
-                    )
-                }
-                val apps = remember { appCatalog.listLaunchable() }
                 if (apps.isEmpty()) {
                     Text("No launchable apps detected.", style = MaterialTheme.typography.bodySmall)
                 } else {
-                    apps.take(30).forEach { app ->
-                        val isSelected = allowlistPrefs.value.contains(app.packageName)
+                    apps.take(40).forEach { app ->
+                        val isSelected = app.packageName in allowlist
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
@@ -306,8 +343,7 @@ fun SettingsScreen(
                             Checkbox(
                                 checked = isSelected,
                                 onCheckedChange = { checked ->
-                                    if (checked) allowlistPrefs.value += app.packageName
-                                    else allowlistPrefs.value -= app.packageName
+                                    allowlist = if (checked) allowlist + app.packageName else allowlist - app.packageName
                                 }
                             )
                             Column {
@@ -319,28 +355,42 @@ fun SettingsScreen(
                     }
                 }
                 Button(
-                    onClick = {
-                        scope.launch {
-                            runCatching {
-                                prefsStore.setAppAllowlist(allowlistPrefs.value.joinToString(","))
-                            }
-                        }
-                    }
-                ) { Text("Save app allowlist") }
+                    onClick = { viewModel.setAppAllowlist(allowlist) },
+                    enabled = allowlist != ui.appAllowlist
+                ) { Text(if (allowlist == ui.appAllowlist) "App allowlist saved" else "Save app allowlist") }
             }
         }
 
-        // Privacy & Data
+        // Privacy & Memory settings
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Privacy & Data", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "Stored locally: task history (commands, step summaries, outcomes), approval records, and local notes. "
-                    + "Chat messages stay in memory for this session only. No audio recordings or screen frames are stored. "
-                    + "Cloud sync is disabled by default.",
+                    "Stored locally: task history and steps, approval records, local notes, encrypted memory rows (Android Keystore AES/GCM), " +
+                        "project workspace files, research history, and the optional wake-word model if you downloaded it. " +
+                        "Chat messages stay in memory for the session. No audio recordings or screen frames are stored. " +
+                        "Screen frames and memory context go to the AI provider for inference only when needed.",
                     style = MaterialTheme.typography.bodySmall
                 )
-                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Enable local memory", modifier = Modifier.weight(1f))
+                    Switch(checked = ui.memoryEnabled, onCheckedChange = viewModel::setMemoryEnabled)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Memory local-only (blocks cloud eligibility)", modifier = Modifier.weight(1f))
+                    Switch(checked = ui.memoryLocalOnly, onCheckedChange = viewModel::setMemoryLocalOnly)
+                }
+                Text(
+                    "Cloud sync is disabled in this build (no approved backend configured). Opt-in was not enabled; sensitive/high-sensitivity memories are never cloud-eligible.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    "Manage, edit, search, or export memory in the Hub tab.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(4.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = viewModel::clearConversation) { Text("Clear conversation") }
                     TextButton(onClick = { showDeleteAllConfirm = true }) { Text("Delete all local data") }
@@ -350,6 +400,48 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            }
+        }
+
+        // Performance, Storage & Battery
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Performance, Storage & Battery", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    ui.performanceReport,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = viewModel::refreshPerformance, enabled = !ui.performanceBusy) {
+                        Text(if (ui.performanceBusy) "Measuring…" else "Refresh measurements")
+                    }
+                    OutlinedButton(onClick = viewModel::clearAppCache, enabled = !ui.performanceBusy) { Text("Clear app cache") }
+                }
+                ui.lastCacheFreed?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.tertiary) }
+                Text(
+                    "Cache cleanup touches only the app cache directory. Wake-word model storage is removed separately from the Wake Word section.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
+        // External integrations
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("External AI Platforms", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Integration status is reported honestly. No credentials are stored for third-party platforms and no fabricated connection is shown.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                ui.externalStatuses.forEach { info ->
+                    Text(
+                        "• ${info.name} [${info.type}] — ${if (info.available) "available" else "not configured"}: ${info.description}",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
             }
         }
 
@@ -363,11 +455,16 @@ fun SettingsScreen(
                 )
                 Text("Registered tools: ${ui.toolIds.joinToString(", ")}", style = MaterialTheme.typography.bodySmall)
                 Text(
-                    "Listening: ${ui.isListening} · Speaking: ${ui.isSpeaking} · Thinking: ${ui.thinking}",
+                    "Listening: ${ui.isListening} · Speaking: ${ui.isSpeaking} · Thinking: ${ui.thinking} · Screen share: ${ui.screenShareActive}",
                     style = MaterialTheme.typography.bodySmall
                 )
                 Text(
-                    "Version: 2.0.0 · Screen share: 2/5/10 min · Memory: local-first encrypted · Wake word: Hey Mobi (Vosk, model not bundled)",
+                    "Wake word: ${if (ui.wakeModelInstalled) "Vosk model installed (runtime unverified on this device)" else "SpeechRecognizer fallback (Vosk model not installed)"} · Accessibility: ${if (ui.accessibilityEnabled) "enabled" else "disabled"}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    "Version: 2.0.0 · Screen share: 2/5/10 min · Memory: local-first encrypted · Cloud sync: disabled/no backend",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -382,7 +479,11 @@ fun SettingsScreen(
             onDismissRequest = { showDeleteAllConfirm = false },
             title = { Text("Delete all local data?") },
             text = {
-                Text("This stops the assistant, deletes task history, notes, approval records, and the stored API key, and resets preferences. This cannot be undone.")
+                Text(
+                    "This stops the assistant and screen sharing, deletes task history, steps, notes, approval records, " +
+                        "encrypted memory, research history, project workspace files, persistent task queue, the optional wake-word model, " +
+                        "local send-guard entries, and the stored API key, and resets preferences. This cannot be undone."
+                )
             },
             confirmButton = {
                 TextButton(onClick = {

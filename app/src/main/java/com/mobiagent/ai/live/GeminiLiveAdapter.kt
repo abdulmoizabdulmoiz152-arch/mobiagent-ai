@@ -31,8 +31,12 @@ class GeminiLiveAdapter(
     private var socket: WebSocket? = null
 
     override suspend fun connect(config: LiveConfig) {
-        val url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${config.apiKey}"
-        val request = Request.Builder().url(url).build()
+        // Pass the API key in the x-goog-api-key header so it never appears in URLs or logs.
+        val url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+        val request = Request.Builder()
+            .url(url)
+            .header("x-goog-api-key", config.apiKey.trim())
+            .build()
         socket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 val setup = JSONObject()

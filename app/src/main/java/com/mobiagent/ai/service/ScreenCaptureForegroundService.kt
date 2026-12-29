@@ -5,27 +5,36 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
+import android.app.PendingIntent
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import com.mobiagent.ai.MobiAgentApplication
 
 class ScreenCaptureForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         createChannel()
-        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("MobiAgent Screen Share")
-            .setContentText("Screen capture active")
-            .setSmallIcon(android.R.drawable.ic_menu_view)
-            .setOngoing(true)
-            .build()
-        startForeground(NOTIFICATION_ID, notification)
+        startForeground(NOTIFICATION_ID, buildNotification("Screen capture active"))
+        // Start actual MediaProjection capture only after this foreground service is running.
+        val app = application as? MobiAgentApplication
+        app?.container?.screenShareManager?.onServiceReady()
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_NOT_STICKY
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            val app = application as? MobiAgentApplication
+            app?.container?.screenShareManager?.stop()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        return START_NOT_STICKY
+    }
 
     override fun onDestroy() {
+        val app = application as? MobiAgentApplication
+        app?.container?.screenShareManager?.onServiceDestroyed()
         super.onDestroy()
     }
 
@@ -39,8 +48,47 @@ class ScreenCaptureForegroundService : Service() {
         }
     }
 
+    private fun buildNotification(text: String): Notification {
+        val stopIntent = Intent(this, ScreenCaptureForegroundService::class.java).apply { action = ACTION_STOP }
+        val stopPending = PendingIntent.getService(
+            this,
+            2,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("MobiAgent Screen Share")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.ic_menu_view)
+            .addAction(0, "Stop", stopPending)
+            .setOngoing(true)
+        return builder.build()
+    }
+
     companion object {
         const val CHANNEL_ID = "mobiagent_screen"
         const val NOTIFICATION_ID = 43
+        const val ACTION_STOP = "com.mobiagent.ai.action.STOP_SCREEN_SHARE"
+
+        /** Updates the ongoing screen-share notification text without changing its channel. */
+        fun updateNotificationText(context: Context, text: String) {
+            runCatching {
+                val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                val stopPending = PendingIntent.getService(
+                    context,
+                    2,
+                    Intent(context, ScreenCaptureForegroundService::class.java).apply { action = ACTION_STOP },
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+                    .setContentTitle("MobiAgent Screen Share")
+                    .setContentText(text)
+                    .setSmallIcon(android.R.drawable.ic_menu_view)
+                    .addAction(0, "Stop", stopPending)
+                    .setOngoing(true)
+                    .build()
+                manager.notify(NOTIFICATION_ID, notification)
+            }
+        }
     }
 }

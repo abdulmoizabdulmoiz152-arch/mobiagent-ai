@@ -1,5 +1,6 @@
 package com.mobiagent.ai.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,17 +8,31 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.mobiagent.ai.MobiAgentApplication
-import com.mobiagent.ai.assistant.AssistantState
 import com.mobiagent.ai.MainActivity
+import com.mobiagent.ai.assistant.AssistantState
+import com.mobiagent.ai.wake.LocalWakeWordEngine
+import com.mobiagent.ai.wake.SpeechRecognizerWakeWordEngine
 import com.mobiagent.ai.wake.VoskWakeWordEngine
+import com.mobiagent.ai.wake.WakeWordModelProvisioner
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 class AssistantForegroundService : Service() {
     private lateinit var container: com.mobiagent.ai.AppContainer
-    private var wakeEngine: VoskWakeWordEngine? = null
+    private var wakeEngine: LocalWakeWordEngine? = null
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var notificationJob: Job? = null
+    private var foregroundStarted = false
 
     override fun onCreate() {
         super.onCreate()
@@ -31,8 +46,33 @@ class AssistantForegroundService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            container.stateStore.set(AssistantState.PERMISSION_REQUIRED)
+            stopSelf()
+            return START_NOT_STICKY
+        }
         container.stateStore.set(AssistantState.STARTING)
-        startForeground(NOTIFICATION_ID, buildNotification())
+        try {
+            startForeground(NOTIFICATION_ID, buildNotification("Starting…"))
+            foregroundStarted = true
+        } catch (e: Exception) {
+            container.stateStore.set(AssistantState.ERROR)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        notificationJob?.cancel()
+        notificationJob = serviceScope.launch {
+            container.stateStore.state.collect { state ->
+                if (foregroundStarted) {
+                    val text = notificationTextFor(state)
+                    val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    runCatching { manager.notify(NOTIFICATION_ID, buildNotification(text)) }
+                }
+            }
+        }
+        container.conversationManager.onReturnToWake = {
+            if (container.stateStore.get() != AssistantState.OFF) startWakeEngine()
+        }
         container.conversationManager.start()
         startWakeEngine()
         return START_STICKY
@@ -40,30 +80,76 @@ class AssistantForegroundService : Service() {
 
     override fun onDestroy() {
         stopAssistant()
+        serviceScope.cancel()
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun startWakeEngine() {
-        runCatching {
-            val engine = VoskWakeWordEngine(this, "hey mobi")
-            wakeEngine = engine
-            engine.start { phrase ->
-                container.stateStore.set(AssistantState.LISTENING_USER)
-                container.conversationManager.onWake(phrase)
+        if (wakeEngine?.isRunning == true) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            container.stateStore.set(AssistantState.PERMISSION_REQUIRED)
+            return
+        }
+        val onWake: (String) -> Unit = { phrase ->
+            // Release the wake-word microphone before conversation capture starts (single mic owner).
+            stopWakeEngine()
+            container.stateStore.set(AssistantState.LISTENING_USER)
+            container.conversationManager.onWake(phrase)
+        }
+        val started = runCatching {
+            if (WakeWordModelProvisioner.isInstalled(this)) {
+                VoskWakeWordEngine(this, "hey mobi").also { engine ->
+                    engine.start(onWake)
+                    wakeEngine = engine
+                }
+            } else {
+                // Local model not provisioned yet: use platform speech recognition fallback,
+                // which may require network/Google speech service. Settings shows this status.
+                SpeechRecognizerWakeWordEngine(this, "hey mobi").also { engine ->
+                    engine.start(onWake)
+                    wakeEngine = engine
+                }
             }
-            container.stateStore.set(AssistantState.LISTENING_WAKE)
-        }.onFailure {
+        }.isSuccess
+        if (started) {
+            if (container.stateStore.get() != AssistantState.LISTENING_USER &&
+                container.stateStore.get() != AssistantState.SPEAKING &&
+                container.stateStore.get() != AssistantState.THINKING
+            ) {
+                container.stateStore.set(AssistantState.LISTENING_WAKE)
+            }
+        } else {
+            stopWakeEngine()
             container.stateStore.set(AssistantState.ERROR)
         }
     }
 
-    private fun stopAssistant() {
+    private fun stopWakeEngine() {
         runCatching { wakeEngine?.stop() }
         wakeEngine = null
+    }
+
+    private fun stopAssistant() {
+        container.conversationManager.onReturnToWake = null
+        stopWakeEngine()
         container.conversationManager.stop()
         container.stateStore.set(AssistantState.OFF)
+    }
+
+    private fun notificationTextFor(state: AssistantState): String = when (state) {
+        AssistantState.LISTENING_WAKE -> "Listening for \"Hey Mobi\""
+        AssistantState.LISTENING_USER -> "Listening to you"
+        AssistantState.THINKING -> "Thinking…"
+        AssistantState.SPEAKING -> "Speaking…"
+        AssistantState.RECONNECTING -> "Reconnecting…"
+        AssistantState.ERROR -> "Assistant error — open MobiAgent"
+        AssistantState.PERMISSION_REQUIRED -> "Permission required"
+        AssistantState.STARTING -> "Starting…"
+        AssistantState.STOPPING -> "Stopping…"
+        AssistantState.PAUSED_BY_SYSTEM -> "Paused by system"
+        else -> "Assistant active"
     }
 
     private fun createChannel() {
@@ -78,14 +164,14 @@ class AssistantForegroundService : Service() {
         }
     }
 
-    private fun buildNotification(): Notification {
+    private fun buildNotification(text: String): Notification {
         val openIntent = Intent(this, MainActivity::class.java)
         val openPending = PendingIntent.getActivity(this, 0, openIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val stopIntent = Intent(this, AssistantForegroundService::class.java).apply { action = ACTION_STOP }
         val stopPending = PendingIntent.getService(this, 1, stopIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("MobiAgent Assistant")
-            .setContentText("Listening for Hey Mobi")
+            .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(openPending)
             .addAction(0, "Stop", stopPending)

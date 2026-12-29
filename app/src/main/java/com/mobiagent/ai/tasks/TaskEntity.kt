@@ -11,5 +11,20 @@ data class TaskEntity(
     val priority: Int = 0,
     val checkpoint: String = "",
     val lastUpdate: Long = System.currentTimeMillis(),
-    val errorMessage: String = ""
-)
+    val errorMessage: String = "",
+    val attempts: Int = 0,
+    val maxAttempts: Int = 3,
+    val dedupeKey: String = "",
+    val resultSummary: String = "",
+    val nextRunAt: Long = 0L,
+    val createdAt: Long = System.currentTimeMillis()
+) {
+    companion object {
+        const val STATUS_QUEUED = "queued"
+        const val STATUS_RUNNING = "running"
+        const val STATUS_BLOCKED = "blocked"
+        const val STATUS_COMPLETED = "completed"
+        const val STATUS_FAILED = "failed"
+        const val STATUS_CANCELLED = "cancelled"
+    }
+}

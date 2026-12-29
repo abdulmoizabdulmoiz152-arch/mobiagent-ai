@@ -268,8 +268,85 @@ class GeminiProvider(
         }
     }
 
+    override suspend fun generateWithImage(
+        apiKey: String,
+        modelId: String,
+        prompt: String,
+        imageJpeg: ByteArray,
+        systemInstruction: String?
+    ): ProviderResult<String> {
+        val key = apiKey.trim()
+        validateKeyCharacters(key)?.let { return ProviderResult.Failure(it) }
+        if (!capabilities.vision) {
+            return ProviderResult.Failure(ProviderError(ProviderErrorCode.INVALID_REQUEST, "Configured provider does not support vision."))
+        }
+        if (imageJpeg.isEmpty() || imageJpeg.size > MAX_IMAGE_BYTES) {
+            return ProviderResult.Failure(ProviderError(ProviderErrorCode.INVALID_REQUEST, "Screen frame is missing or too large."))
+        }
+        val model = modelId.trim().ifBlank { defaultModelId }
+        val encodedModel = encodeModelPath(model)
+        if (encodedModel.isBlank()) {
+            return ProviderResult.Failure(ProviderError(ProviderErrorCode.INVALID_REQUEST, "Model ID is invalid."))
+        }
+        return try {
+            val body = buildVisionRequestBody(prompt, systemInstruction, imageJpeg)
+            val request = Request.Builder()
+                .url("$baseUrl/models/$encodedModel:generateContent")
+                .header("x-goog-api-key", key)
+                .post(body.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            when (val outcome = execute(request)) {
+                is HttpOutcome.Response -> {
+                    if (outcome.code in 200..299) {
+                        val parsed = parseGenerateContentResponse(outcome.body)
+                        if (parsed == null) {
+                            ProviderResult.Failure(ProviderError(ProviderErrorCode.UNKNOWN, "Vision response was empty or blocked."))
+                        } else {
+                            ProviderResult.Success(parsed)
+                        }
+                    } else {
+                        ProviderResult.Failure(mapError(outcome.code, outcome.body))
+                    }
+                }
+                is HttpOutcome.Failure -> ProviderResult.Failure(networkFailure(outcome.error))
+                is HttpOutcome.ProtocolError -> ProviderResult.Failure(ProviderError(ProviderErrorCode.UNKNOWN, "Could not read the provider response."))
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            ProviderResult.Failure(ProviderError(ProviderErrorCode.UNKNOWN, "Vision request failed due to an unexpected error."))
+        }
+    }
+
     companion object {
         private val JSON_MEDIA_TYPE = "application/json".toMediaType()
+        private const val MAX_IMAGE_BYTES = 4 * 1024 * 1024
+
+        /** Builds a generateContent body containing one transient JPEG screen frame. */
+        internal fun buildVisionRequestBody(prompt: String, systemInstruction: String?, jpeg: ByteArray): String {
+            val root = JSONObject()
+            if (!systemInstruction.isNullOrBlank()) {
+                root.put("systemInstruction", JSONObject().put(
+                    "parts", JSONArray().put(JSONObject().put("text", systemInstruction))
+                ))
+            }
+            val parts = JSONArray()
+                .put(JSONObject().put("text", prompt))
+                .put(
+                    JSONObject().put(
+                        "inlineData",
+                        JSONObject()
+                            .put("mimeType", "image/jpeg")
+                            .put("data", java.util.Base64.getEncoder().encodeToString(jpeg))
+                    )
+                )
+            root.put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
+            root.put("generationConfig", JSONObject().apply {
+                put("temperature", 0.2)
+                put("maxOutputTokens", 512)
+            })
+            return root.toString()
+        }
 
         /** Prevent path manipulation via user-supplied model IDs. */
         internal fun encodeModelPath(modelId: String): String =

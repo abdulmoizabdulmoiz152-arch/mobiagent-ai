@@ -1,57 +1,98 @@
 package com.mobiagent.ai.ui
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings as AndroidSettings
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import com.mobiagent.ai.apps.AppCatalog
 import com.mobiagent.ai.data.PreferencesStore
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
- * Guided first-run setup (Module 01).
- *
- * Real behaviour: collects app allowlist selections, explains permissions and guides to
- * Android Settings, captures voice identity + language, records privacy choices, and persists
- * everything to PreferencesStore on Finish. All selections can be changed later in Settings.
+ * Guided first-run setup (Module 01). All writes complete before the wizard closes; failure is
+ * shown instead of silently advancing. Every choice remains editable in Settings.
  */
 @Composable
 fun OnboardingScreen(
     appCatalog: AppCatalog,
     prefsStore: PreferencesStore,
+    ui: AgentUiState,
+    onSaveApiKey: (String) -> Boolean,
     onFinish: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var step by remember { mutableStateOf(0) }
-    val steps = listOf("Welcome", "App Allowlist", "Permissions", "Voice & Language", "Privacy", "Summary")
+    val steps = listOf("Welcome", "App Allowlist", "Permissions", "AI Provider", "Voice & Language", "Privacy", "Summary")
 
-    val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-
-    // --- Step 1: app allowlist selections ---
     val allApps = remember { appCatalog.listLaunchable() }
-    var selectedPackages by remember { mutableStateOf(mutableSetOf<String>()) }
+    var selectedPackages by remember { mutableStateOf(emptySet<String>()) }
 
-    // --- Step 4: voice identity + language ---
+    var keyInput by remember { mutableStateOf("") }
+    var keySaved by remember { mutableStateOf(ui.hasApiKey) }
+    var keyError by remember { mutableStateOf<String?>(null) }
+    var modelId by remember { mutableStateOf(ui.modelId) }
+
     var voiceIdentity by remember { mutableStateOf("neutral") }
     var languageTag by remember { mutableStateOf("en-US") }
 
-    // --- Step 5: privacy ---
+    var memoryEnabled by remember { mutableStateOf(true) }
     var memoryLocalOnly by remember { mutableStateOf(true) }
     var cloudSyncOptIn by remember { mutableStateOf(false) }
+
+    var micGranted by remember { mutableStateOf(false) }
+    var notificationsGranted by remember { mutableStateOf(false) }
+    var accessibilityEnabled by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
+    var saveError by remember { mutableStateOf<String?>(null) }
+
+    fun refreshPermissionStatuses() {
+        micGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        notificationsGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        } else true
+        accessibilityEnabled = runCatching {
+            val services = AndroidSettings.Secure.getString(context.contentResolver, AndroidSettings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+            services?.contains("${context.packageName}/.accessibility.MobiAccessibilityService") == true
+        }.getOrDefault(false)
+    }
+    LaunchedEffect(step) { refreshPermissionStatuses() }
 
     Column(
         modifier = Modifier
@@ -69,26 +110,23 @@ fun OnboardingScreen(
         when (step) {
             0 -> {
                 Text(
-                    "Welcome to MobiAgent AI. This guided setup lets you choose which apps MobiAgent may act within, "
-                    + "your assistant voice identity, language, and privacy preferences. You can change all of these later in Settings.",
+                    "Welcome to MobiAgent AI. This guided setup configures app access, permissions, provider key, " +
+                        "voice identity, language and privacy. Everything can be changed later in Settings.",
                     style = MaterialTheme.typography.bodyMedium
                 )
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "Screen capture is never automatic — it only runs when you explicitly start Screen Share.",
+                    "Screen capture is never automatic — it only runs when you explicitly start Screen Share and grant Android consent.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
 
             1 -> {
+                Text("Choose which apps MobiAgent may act within (allowlist).", style = MaterialTheme.typography.bodyMedium)
                 Text(
-                    "App Allowlist — choose which installed apps MobiAgent may act within.",
-                    style = MaterialTheme.typography.bodyMedium
-                )
-                Text(
-                    "Only launchable apps visible under Android package-visibility rules are shown. "
-                    + "MobiAgent will not act in apps outside this list.",
+                    "Only launchable apps visible under Android package-visibility rules are shown. " +
+                        "Accessibility and launch tools refuse apps outside this allowlist.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -96,8 +134,8 @@ fun OnboardingScreen(
                 if (allApps.isEmpty()) {
                     Text("No launchable apps detected.", style = MaterialTheme.typography.bodySmall)
                 } else {
-                    allApps.take(30).forEach { app ->
-                        val isSelected = selectedPackages.contains(app.packageName)
+                    allApps.take(40).forEach { app ->
+                        val isSelected = app.packageName in selectedPackages
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
@@ -105,8 +143,7 @@ fun OnboardingScreen(
                             Checkbox(
                                 checked = isSelected,
                                 onCheckedChange = { checked ->
-                                    if (checked) selectedPackages += app.packageName
-                                    else selectedPackages -= app.packageName
+                                    selectedPackages = if (checked) selectedPackages + app.packageName else selectedPackages - app.packageName
                                 }
                             )
                             Column {
@@ -120,16 +157,15 @@ fun OnboardingScreen(
             }
 
             2 -> {
+                Text("Permissions — what MobiAgent requests and when.", style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.height(8.dp))
+                Text("Microphone: ${if (micGranted) "GRANTED" else "not granted"} — requested only when you use voice input.")
+                Text("Notifications: ${if (notificationsGranted) "GRANTED" else "not granted"} — task results and foreground status.")
+                Text("Accessibility service: ${if (accessibilityEnabled) "ENABLED" else "disabled"} — a system-wide Android toggle you enable in Settings; MobiAgent's app-local allowlist restricts which apps it acts within.")
                 Text(
-                    "Permissions — what MobiAgent requests and when.",
-                    style = MaterialTheme.typography.bodyMedium
-                )
-                Text(
-                    "• Microphone: requested only when you use voice input.\n"
-                    + "• Screen capture: Android system consent is shown only when you start Screen Share.\n"
-                    + "• Accessibility: a system-wide toggle you enable in Android Settings; MobiAgent's allowlist restricts which apps it may act within.\n"
-                    + "• No contacts, location, or storage permissions are requested by default.",
-                    style = MaterialTheme.typography.bodySmall
+                    "Screen capture consent is shown by Android only when you start Screen Share. No contacts, location, or storage permissions are requested.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(Modifier.height(12.dp))
                 OutlinedButton(
@@ -140,144 +176,175 @@ fun OnboardingScreen(
                                 Uri.parse("package:${context.packageName}")
                             ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                             context.startActivity(intent)
-                        } catch (_: Exception) {
-                            // Fall back to telling the user to open settings manually.
-                        }
+                        } catch (_: Exception) { }
                     }
                 ) { Text("Open Android App Settings") }
                 Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = {
+                        try {
+                            context.startActivity(Intent(AndroidSettings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        } catch (_: Exception) { }
+                    }
+                ) { Text("Open Accessibility Settings") }
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(onClick = { refreshPermissionStatuses() }) { Text("Refresh permission status") }
+            }
+
+            3 -> {
+                Text("AI Provider — Google Gemini (optional at setup).", style = MaterialTheme.typography.bodyMedium)
                 Text(
-                    "Tap 'Open Android App Settings' to review MobiAgent's permissions at any time.",
+                    "The key is stored with Android Keystore encryption and sent only to Gemini's API via header. " +
+                        "You can skip this and add it later in Settings.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(12.dp))
+                Text(if (keySaved) "API key: configured" else "API key: not configured")
+                OutlinedTextField(
+                    value = keyInput,
+                    onValueChange = { keyInput = it },
+                    label = { Text(if (keySaved) "Replace Gemini API key (optional)" else "Gemini API key (optional)") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Button(
+                        onClick = {
+                            if (onSaveApiKey(keyInput)) {
+                                keySaved = true
+                                keyInput = ""
+                                keyError = null
+                            } else {
+                                keyError = "Key was not saved. Check for spaces/non-ASCII characters or empty input."
+                            }
+                        },
+                        enabled = keyInput.isNotBlank()
+                    ) { Text("Save key") }
+                    OutlinedButton(onClick = { keySaved = false; keyError = null }) { Text("Skip for now") }
+                }
+                keyError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = modelId,
+                    onValueChange = { modelId = it },
+                    label = { Text("Gemini model ID") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text(
+                    "Model capabilities (text, vision) are verified by the provider at runtime; results are shown in Settings diagnostics.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
 
-            3 -> {
+            4 -> {
+                Text("Voice & Language — assistant voice identity and response language.", style = MaterialTheme.typography.bodyMedium)
                 Text(
-                    "Voice & Language — assistant voice identity and response language.",
-                    style = MaterialTheme.typography.bodyMedium
-                )
-                Text(
-                    "Choose the grammatical identity for Urdu responses. This is an assistant setting, not an assumption about you.",
+                    "Choose the grammatical identity for the assistant's own Urdu first-person responses. " +
+                        "This is an assistant setting, not an assumption about you.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(Modifier.height(12.dp))
                 Text("Voice identity", style = MaterialTheme.typography.labelLarge)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = voiceIdentity == "neutral",
-                        onClick = { voiceIdentity = "neutral" },
-                        label = { Text("Neutral") }
-                    )
-                    FilterChip(
-                        selected = voiceIdentity == "masculine",
-                        onClick = { voiceIdentity = "masculine" },
-                        label = { Text("Masculine") }
-                    )
-                    FilterChip(
-                        selected = voiceIdentity == "feminine",
-                        onClick = { voiceIdentity = "feminine" },
-                        label = { Text("Feminine") }
-                    )
+                    FilterChip(selected = voiceIdentity == "neutral", onClick = { voiceIdentity = "neutral" }, label = { Text("Neutral") })
+                    FilterChip(selected = voiceIdentity == "masculine", onClick = { voiceIdentity = "masculine" }, label = { Text("Masculine") })
+                    FilterChip(selected = voiceIdentity == "feminine", onClick = { voiceIdentity = "feminine" }, label = { Text("Feminine") })
                 }
                 Spacer(Modifier.height(12.dp))
                 Text("Response language", style = MaterialTheme.typography.labelLarge)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = languageTag == "en-US",
-                        onClick = { languageTag = "en-US" },
-                        label = { Text("English (US)") }
-                    )
-                    FilterChip(
-                        selected = languageTag == "ur-PK",
-                        onClick = { languageTag = "ur-PK" },
-                        label = { Text("اردو (PK)") }
-                    )
+                    FilterChip(selected = languageTag == "en-US", onClick = { languageTag = "en-US" }, label = { Text("English (US)") })
+                    FilterChip(selected = languageTag == "ur-PK", onClick = { languageTag = "ur-PK" }, label = { Text("اردو (PK)") })
                 }
             }
 
-            4 -> {
-                Text(
-                    "Privacy — where your information is stored.",
-                    style = MaterialTheme.typography.bodyMedium
-                )
+            5 -> {
+                Text("Privacy — where your information is stored.", style = MaterialTheme.typography.bodyMedium)
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "Memory is local-first and stays on this device by default. Sensitive information (passwords, API keys, "
-                    + "financial details, health data) is never sent to cloud sync, even if you opt in below.",
+                    "Memory and projects stay local-first on this device. Memory rows are encrypted with an Android Keystore key. " +
+                        "High-sensitivity and credential-like content is never stored as memory or sent to cloud sync.",
                     style = MaterialTheme.typography.bodySmall
                 )
-                Spacer(Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Switch(checked = memoryLocalOnly, onCheckedChange = { memoryLocalOnly = it })
-                    Text(
-                        "Keep memory local-only (recommended)",
-                        modifier = Modifier.weight(1f),
-                        style = MaterialTheme.typography.bodyMedium
-                    )
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Switch(checked = memoryEnabled, onCheckedChange = { memoryEnabled = it })
+                    Text("Enable local memory", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
                 }
-                Spacer(Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Switch(checked = memoryLocalOnly, onCheckedChange = { memoryLocalOnly = it })
+                    Text("Keep memory local-only (recommended)", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                }
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Switch(checked = cloudSyncOptIn, onCheckedChange = { cloudSyncOptIn = it })
                     Text(
-                        "Allow optional cloud sync for non-sensitive items only (not configured until a backend is selected)",
+                        "Allow optional cloud sync for non-sensitive items (no backend is configured, so sync remains disabled)",
                         modifier = Modifier.weight(1f),
                         style = MaterialTheme.typography.bodyMedium
                     )
                 }
                 if (cloudSyncOptIn) {
                     Text(
-                        "Cloud sync is disabled until you select and configure a backend in Settings.",
+                        "Cloud sync is disabled in this build until an owner-approved backend is configured and tested. Your preference is not treated as consent to upload.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
 
-            5 -> {
-                Text(
-                    "Setup Summary", style = MaterialTheme.typography.bodyMedium
-                )
+            6 -> {
+                Text("Setup Summary", style = MaterialTheme.typography.bodyMedium)
                 Spacer(Modifier.height(8.dp))
                 Text("Apps in allowlist: ${selectedPackages.size}")
+                Text("API key: ${if (keySaved) "configured" else "not configured"}")
+                Text("Model: $modelId")
                 Text("Voice identity: $voiceIdentity")
                 Text("Language: ${if (languageTag == "ur-PK") "اردو (PK)" else "English (US)"}")
-                Text("Memory local-only: $memoryLocalOnly")
-                Text("Cloud sync opt-in: $cloudSyncOptIn")
+                Text("Local memory: ${if (memoryEnabled) "enabled" else "disabled"} · local-only: $memoryLocalOnly")
+                Text("Cloud sync requested: $cloudSyncOptIn (disabled until configured)")
+                saveError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
             }
         }
 
         Spacer(Modifier.weight(1f))
+        Spacer(Modifier.height(12.dp))
         Row {
             if (step > 0) {
-                OutlinedButton(onClick = { step-- }) { Text("Back") }
+                OutlinedButton(onClick = { step-- }, enabled = !saving) { Text("Back") }
             }
             Spacer(Modifier.weight(1f))
             if (step < steps.lastIndex) {
-                Button(onClick = { step++ }) { Text("Next") }
+                Button(onClick = { step++ }, enabled = !saving) { Text("Next") }
             } else {
                 Button(
+                    enabled = !saving,
                     onClick = {
                         scope.launch {
-                            runCatching {
-                                val packageList = selectedPackages.joinToString(",")
-                                prefsStore.setAppAllowlist(packageList)
-                                prefsStore.setVoiceIdentity(voiceIdentity)
-                                prefsStore.setLanguageTag(languageTag)
-                                prefsStore.setOnboardingCompleted(true)
+                            saving = true
+                            saveError = null
+                            val outcome = runCatching {
+                                withContext(Dispatchers.IO) {
+                                    prefsStore.setAppAllowlist(selectedPackages.joinToString(","))
+                                    prefsStore.setVoiceIdentity(voiceIdentity)
+                                    prefsStore.setLanguageTag(languageTag)
+                                    prefsStore.setMemoryEnabled(memoryEnabled)
+                                    prefsStore.setMemoryLocalOnly(memoryLocalOnly)
+                                    prefsStore.setCloudSyncOptIn(cloudSyncOptIn)
+                                    prefsStore.setModelId(modelId.trim().ifBlank { "gemini-3.5-flash-lite" })
+                                    prefsStore.setOnboardingCompleted(true)
+                                }
+                            }
+                            saving = false
+                            outcome.onSuccess { onFinish() }.onFailure { error ->
+                                saveError = "Could not save setup preferences (${error.javaClass.simpleName}). Please try again."
                             }
                         }
-                        onFinish()
                     }
-                ) { Text("Finish Setup") }
+                ) { Text(if (saving) "Saving…" else "Finish Setup") }
             }
         }
     }

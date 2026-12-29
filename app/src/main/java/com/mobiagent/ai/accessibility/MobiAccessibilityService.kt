@@ -2,19 +2,39 @@ package com.mobiagent.ai.accessibility
 
 import android.accessibilityservice.AccessibilityService
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import com.mobiagent.ai.AccessibilityServiceHolder
 
 /**
- * System accessibility service. The user must enable this in Android Settings.
- * It forwards events to the AccessibilityController held by AccessibilityServiceHolder.
+ * System accessibility service. The user must explicitly enable it in Android Settings.
+ * It exposes the active window root only while a task needs it; no continuous scraping.
  */
 class MobiAccessibilityService : AccessibilityService() {
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+        AccessibilityServiceHolder.controller?.checkServiceEnabled()
+    }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         event?.let { AccessibilityServiceHolder.controller?.onEvent(it) }
     }
 
-    override fun onInterrupt() {
-        // No persistent controller reference needed; holder is used.
+    override fun onInterrupt() = Unit
+
+    override fun onDestroy() {
+        if (instance === this) instance = null
+        super.onDestroy()
+    }
+
+    fun activeRoot(): AccessibilityNodeInfo? = runCatching { rootInActiveWindow }.getOrNull()
+
+    fun performBack(): Boolean = runCatching { performGlobalAction(GLOBAL_ACTION_BACK) }.getOrDefault(false)
+
+    companion object {
+        @Volatile
+        var instance: MobiAccessibilityService? = null
+            private set
     }
 }

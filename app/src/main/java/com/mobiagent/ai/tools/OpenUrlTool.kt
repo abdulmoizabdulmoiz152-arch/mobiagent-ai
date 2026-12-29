@@ -5,9 +5,13 @@ import android.content.Intent
 import android.net.Uri
 import com.mobiagent.ai.data.LocalNoteDao
 import com.mobiagent.ai.data.LocalNoteEntity
+import com.mobiagent.ai.data.PreferencesStore
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.first
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 
 /** Opens an allowlisted URI via Android's implicit intent resolver (R1 handoff). */
 class OpenUriTool(private val context: Context) : DeviceTool {
@@ -51,69 +55,100 @@ class OpenUriTool(private val context: Context) : DeviceTool {
     }
 }
 
-/** Launches an installed app from a fixed allowlist (R1). */
-class OpenAppTool(private val context: Context) : DeviceTool {
+/** Launches an installed app only when it is selected in the user's MobiAgent allowlist (R1). */
+class OpenAppTool(
+    private val context: Context,
+    private val prefsStore: PreferencesStore
+) : DeviceTool {
     override val descriptor = ToolDescriptor(
         id = "open_app",
         displayName = "Open app",
-        description = "Launch an allowlisted installed app by friendly name or package.",
-        inputHint = "{\"app\":\"chrome\"} or {\"package\":\"com.android.chrome\"}",
+        description = "Launch an installed app that is explicitly enabled in the MobiAgent app allowlist.",
+        inputHint = "{\"app\":\"Chrome\"} or {\"package\":\"com.android.chrome\"}",
         requiredArgs = emptyList(),
         risk = RiskLevel.R1_LOW_REVERSIBLE,
         requiresConfirmation = false,
-        expectedPostcondition = "Launch intent was started; screen state is not observed."
+        expectedPostcondition = "Launch intent was started for an allowlisted package; screen state is not observed."
     )
 
+    private suspend fun allowlist(): Set<String> =
+        runCatching { prefsStore.prefs.first().allowedPackages }.getOrDefault(emptySet())
+
+    private fun resolvePackages(appRaw: String, pkgRaw: String): List<String> {
+        if (pkgRaw.isNotEmpty()) return listOf(pkgRaw)
+        val app = appRaw.trim().lowercase()
+        if (app.isEmpty()) return emptyList()
+        if (app == "phone") return listOf("com.google.android.dialer", "com.android.dialer")
+        ALLOWED_APPS[app]?.let { return listOf(it) }
+        val launchable = com.mobiagent.ai.apps.AppCatalog(context).listLaunchable()
+        val match = launchable.firstOrNull {
+            it.label.lowercase() == app
+        } ?: launchable.firstOrNull {
+            it.label.lowercase().startsWith(app)
+        }
+        return listOfNotNull(match?.packageName)
+    }
+
+    private fun resolvePackagesBlocking(arguments: JSONObject): List<String> =
+        resolvePackages(arguments.optString("app"), arguments.optString("package").trim())
+
     override fun validate(arguments: JSONObject): String? {
-        val app = arguments.optString("app").trim().lowercase()
+        val app = arguments.optString("app").trim()
         val pkg = arguments.optString("package").trim()
         if (app.isEmpty() && pkg.isEmpty()) return "Provide 'app' or 'package'"
-        val catalog = com.mobiagent.ai.apps.AppCatalog(context)
-        val launchable = catalog.listLaunchable()
-        if (app.isNotEmpty() && launchable.none { it.label.lowercase() == app || it.packageName == app }) {
-            return "App not installed or not launchable: $app"
-        }
-        if (pkg.isNotEmpty() && context.packageManager.getLaunchIntentForPackage(pkg) == null) {
-            return "Package not installed or not launchable: $pkg"
+        val packages = resolvePackagesBlocking(arguments)
+        if (packages.isEmpty()) return "App not installed or not launchable: ${app.ifEmpty { pkg }}"
+        val pm = context.packageManager
+        val launchable = packages.filter { pm.getLaunchIntentForPackage(it) != null }
+        if (launchable.isEmpty()) return "Package not installed or not launchable: ${packages.joinToString()}"
+        val allowed = runCatching { kotlinx.coroutines.runBlocking { allowlist() } }.getOrDefault(emptySet())
+        if (launchable.none { it in allowed }) {
+            return "App is not in the MobiAgent allowlist. Enable it in Settings > App Allowlist before opening."
         }
         return null
     }
 
     override suspend fun execute(arguments: JSONObject): ToolResult {
-        validate(arguments)?.let { return ToolResult(false, it, errorCode = ToolErrorCode.INVALID_ARGUMENTS) }
-        val app = arguments.optString("app").trim().lowercase()
-        val candidates: List<String> = when {
-            app.isNotEmpty() && app == "phone" -> listOf("com.google.android.dialer", "com.android.dialer")
-            app.isNotEmpty() -> listOfNotNull(ALLOWED_APPS[app])
-            else -> listOf(arguments.optString("package").trim())
+        val app = arguments.optString("app").trim()
+        val pkg = arguments.optString("package").trim()
+        if (app.isEmpty() && pkg.isEmpty()) {
+            return ToolResult(false, "Provide 'app' or 'package'", errorCode = ToolErrorCode.INVALID_ARGUMENTS)
         }
-        if (candidates.isEmpty()) {
-            return ToolResult(false, "App not in allowlist", errorCode = ToolErrorCode.INVALID_ARGUMENTS)
+        val allowed = allowlist()
+        val packages = resolvePackages(app, pkg)
+        if (packages.isEmpty()) {
+            return ToolResult(false, "App not installed or not launchable: ${app.ifEmpty { pkg }}", errorCode = ToolErrorCode.APP_NOT_INSTALLED)
         }
         val pm = context.packageManager
-        for (pkg in candidates) {
-            val launchIntent = pm.getLaunchIntentForPackage(pkg)
-            if (launchIntent != null) {
-                return try {
-                    launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    context.startActivity(launchIntent)
-                    ToolResult(
-                        success = true,
-                        message = "Launched ${app.ifEmpty { pkg }} (launch intent accepted).",
-                        evidence = "Launch intent started for $pkg"
-                    )
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    ToolResult(false, "Could not launch $pkg (${e.javaClass.simpleName}).", errorCode = ToolErrorCode.INTERNAL_ERROR)
-                }
+        val allowedLaunchable = packages.filter { it in allowed && pm.getLaunchIntentForPackage(it) != null }
+        if (allowedLaunchable.isEmpty()) {
+            val installed = packages.any { pm.getLaunchIntentForPackage(it) != null }
+            return if (installed) {
+                ToolResult(
+                    false,
+                    "App is not in the MobiAgent allowlist. Enable it in Settings > App Allowlist before opening.",
+                    errorCode = ToolErrorCode.PERMISSION_REQUIRED
+                )
+            } else {
+                ToolResult(false, "App is not installed or unavailable on this device.", errorCode = ToolErrorCode.APP_NOT_INSTALLED)
             }
         }
-        return ToolResult(
-            success = false,
-            message = "App is not installed or unavailable on this device.",
-            errorCode = ToolErrorCode.APP_NOT_INSTALLED
-        )
+        val target = allowedLaunchable.first()
+        val launchIntent = pm.getLaunchIntentForPackage(target)
+            ?: return ToolResult(false, "App is not installed or unavailable on this device.", errorCode = ToolErrorCode.APP_NOT_INSTALLED)
+        return try {
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(launchIntent)
+            ToolResult(
+                success = true,
+                message = "Launched ${app.ifEmpty { target }} (launch intent accepted).",
+                evidence = "Launch intent started for allowlisted package $target"
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            ToolResult(false, "Could not launch $target (${e.javaClass.simpleName}).", errorCode = ToolErrorCode.INTERNAL_ERROR)
+        }
     }
 
     companion object {
@@ -213,37 +248,123 @@ class ShareTextTool(private val context: Context) : DeviceTool {
     }
 }
 
+/** Pure, testable duplicate-draft guard for messaging handoffs. */
+class MessagingDuplicateGuard(
+    private val now: () -> Long = { System.currentTimeMillis() },
+    private val windowMs: Long = 10 * 60 * 1000L,
+    private val persistence: (String) -> String? = { null },
+    private val persist: (String) -> Unit = {}
+) {
+    private val recent = ConcurrentHashMap<String, Long>()
+
+    private fun key(recipient: String, text: String): String {
+        val normalized = recipient.filter { it.isDigit() } + "|" + text.trim().lowercase().replace(Regex("\\s+"), " ")
+        return MessageDigest.getInstance("SHA-256")
+            .digest(normalized.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+    }
+
+    /** Returns true if an identical handoff was opened recently; records the attempt when not duplicate. */
+    fun checkAndRecord(recipient: String, text: String): Boolean {
+        val k = key(recipient, text)
+        val current = now()
+        val last = recent[k] ?: persistence(k)?.toLongOrNull()
+        if (last != null && current - last in 0..windowMs) {
+            return true
+        }
+        recent[k] = current
+        persist("$k=$current")
+        return false
+    }
+}
+
+/**
+ * Persists duplicate-draft timestamps in app-private SharedPreferences. Only a SHA-256 key and
+ * timestamp are stored (never the message text or recipient number in clear form).
+ */
+class PersistentSendGuardStore(context: Context) {
+    private val prefs = context.applicationContext.getSharedPreferences("mobiagent_send_guard", Context.MODE_PRIVATE)
+
+    fun load(key: String): String? = if (prefs.contains(key)) prefs.getLong(key, 0L).toString() else null
+
+    fun save(entry: String) {
+        val key = entry.substringBefore("=", "")
+        val timestamp = entry.substringAfter("=", "").toLongOrNull() ?: return
+        if (key.length != 64) return
+        val now = System.currentTimeMillis()
+        val editor = prefs.edit()
+        // Prune entries older than 7 days to keep the guard bounded.
+        for (storedKey in prefs.all.keys) {
+            val storedTs = prefs.getLong(storedKey, 0L)
+            if (now - storedTs > 7L * 24 * 3600 * 1000) editor.remove(storedKey)
+        }
+        editor.putLong(key, timestamp).apply()
+    }
+}
+
 /** Opens WhatsApp with a prefilled recipient and draft message (R3 handoff). Never claims delivery. */
-class WhatsAppSendTool(private val context: Context) : DeviceTool {
+class WhatsAppSendTool(
+    private val context: Context,
+    private val prefsStore: PreferencesStore? = null,
+    private val duplicateGuard: MessagingDuplicateGuard = MessagingDuplicateGuard()
+) : DeviceTool {
     override val descriptor = ToolDescriptor(
         id = "whatsapp_send",
         displayName = "WhatsApp send",
-        description = "Open WhatsApp with a draft message for the user to review and send. Delivery is not claimed by MobiAgent.",
-        inputHint = "{\"recipient\":\"+1234567890\",\"text\":\"Hello\"}",
+        description = "Open WhatsApp with a prefilled international phone number and draft message for review. Delivery is not claimed by MobiAgent.",
+        inputHint = "{\"recipient\":\"+923001234567\",\"text\":\"Hello\"}",
         requiredArgs = listOf("recipient", "text"),
         risk = RiskLevel.R3_EXTERNAL_SIDE_EFFECT,
         requiresConfirmation = true,
-        expectedPostcondition = "WhatsApp opened with draft; user must tap Send in WhatsApp."
+        expectedPostcondition = "WhatsApp opened with draft; user must review and tap Send inside WhatsApp."
     )
 
-    override fun validate(arguments: org.json.JSONObject): String? {
+    private suspend fun allowlist(): Set<String>? =
+        prefsStore?.let { store -> runCatching { store.prefs.first().allowedPackages }.getOrDefault(emptySet()) }
+
+    private fun normalizedPhone(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || trimmed.length > 24) return null
+        if (!trimmed.matches(Regex("^[+0-9\\-\\s()]+$"))) return null
+        val digits = trimmed.filter { it.isDigit() }
+        if (digits.length !in 5..15) return null
+        return if (trimmed.startsWith("+")) "+$digits" else digits
+    }
+
+    override fun validate(arguments: JSONObject): String? {
         val recipient = arguments.optString("recipient").trim()
         val text = arguments.optString("text").trim()
-        if (recipient.isEmpty()) return "Provide 'recipient' (phone number or WhatsApp ID)"
+        if (recipient.isEmpty()) return "Provide 'recipient' as an international phone number (e.g., +923001234567). Contact-name lookup is not available without contacts permission, so ask the user for the number."
+        if (normalizedPhone(recipient) == null) return "'recipient' must be a phone number (5-15 digits, optional +)."
         if (text.isEmpty()) return "Provide 'text' (message body)"
+        if (text.length > 4096) return "Message is too long (max 4096 characters)."
         val pm = context.packageManager
         if (pm.getLaunchIntentForPackage("com.whatsapp") == null) {
             return "WhatsApp is not installed on this device."
         }
+        val allowed = runCatching { prefsStore?.let { kotlinx.coroutines.runBlocking { allowlist() } } }.getOrNull()
+        if (allowed != null && "com.whatsapp" !in allowed) {
+            return "WhatsApp is not in the MobiAgent allowlist. Enable it in Settings > App Allowlist first."
+        }
         return null
     }
 
-    override suspend fun execute(arguments: org.json.JSONObject): ToolResult {
+    override suspend fun execute(arguments: JSONObject): ToolResult {
         validate(arguments)?.let { return ToolResult(false, it, errorCode = ToolErrorCode.INVALID_ARGUMENTS) }
-        val recipient = arguments.optString("recipient").trim()
+        val recipientRaw = arguments.optString("recipient").trim()
+        val recipient = normalizedPhone(recipientRaw) ?: recipientRaw
         val text = arguments.optString("text").trim()
+        if (duplicateGuard.checkAndRecord(recipient, text)) {
+            return ToolResult(
+                success = false,
+                message = "This exact WhatsApp draft was already opened recently. Check WhatsApp before retrying; delivery is NOT confirmed by MobiAgent.",
+                evidence = "Duplicate handoff blocked by send guard",
+                errorCode = ToolErrorCode.OUTCOME_UNKNOWN,
+                outcomeUnknown = true
+            )
+        }
         return try {
-            val uri = Uri.parse("https://wa.me/$recipient?text=" + java.net.URLEncoder.encode(text, "UTF-8"))
+            val uri = Uri.parse("https://wa.me/${recipient.trimStart('+')}?text=" + URLEncoder.encode(text, "UTF-8"))
             val intent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             if (intent.resolveActivity(context.packageManager) == null) {
                 return ToolResult(false, "Could not open WhatsApp", errorCode = ToolErrorCode.PLATFORM_UNSUPPORTED)
@@ -251,8 +372,13 @@ class WhatsAppSendTool(private val context: Context) : DeviceTool {
             context.startActivity(intent)
             ToolResult(
                 success = true,
-                message = "WhatsApp opened with draft for $recipient. Review and tap Send in WhatsApp — MobiAgent does not claim delivery.",
-                evidence = "WhatsApp VIEW intent started"
+                message = "WhatsApp opened with a draft for $recipient ($text). Review and tap Send inside WhatsApp. Delivery status: NOT CONFIRMED — MobiAgent cannot verify that the message was sent.",
+                evidence = "WhatsApp VIEW intent started; no send confirmation API invoked",
+                data = JSONObject().apply {
+                    put("recipient", recipient)
+                    put("draftText", text)
+                    put("deliveryStatus", "NOT_CONFIRMED")
+                }
             )
         } catch (e: CancellationException) {
             throw e
@@ -275,15 +401,16 @@ class CreateProjectFileTool(private val builder: com.mobiagent.ai.project.Projec
         expectedPostcondition = "File saved in the local project workspace."
     )
 
-    override fun validate(arguments: org.json.JSONObject): String? {
+    override fun validate(arguments: JSONObject): String? {
         val path = arguments.optString("path").trim()
         val content = arguments.optString("content")
         if (path.isEmpty()) return "Provide 'path' (e.g., index.html)"
         if (content.isNullOrEmpty()) return "Provide 'content' (file body)"
+        if (path.length > 300) return "Path is too long"
         return null
     }
 
-    override suspend fun execute(arguments: org.json.JSONObject): ToolResult {
+    override suspend fun execute(arguments: JSONObject): ToolResult {
         validate(arguments)?.let { return ToolResult(false, it, errorCode = ToolErrorCode.INVALID_ARGUMENTS) }
         val path = arguments.optString("path").trim()
         val content = arguments.optString("content")
@@ -293,7 +420,7 @@ class CreateProjectFileTool(private val builder: com.mobiagent.ai.project.Projec
                 ToolResult(
                     success = true,
                     message = "Created project file: $path",
-                    evidence = "Local file written"
+                    evidence = "Local file written and verified"
                 )
             } else {
                 ToolResult(false, "Could not create project file: $path", errorCode = ToolErrorCode.INTERNAL_ERROR)
