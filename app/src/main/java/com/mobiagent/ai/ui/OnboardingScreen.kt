@@ -89,7 +89,7 @@ fun OnboardingScreen(
         } else true
         accessibilityEnabled = runCatching {
             val services = AndroidSettings.Secure.getString(context.contentResolver, AndroidSettings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
-            services?.contains("${context.packageName}/.accessibility.MobiAccessibilityService") == true
+            services?.contains("MobiAccessibilityService") == true
         }.getOrDefault(false)
     }
     LaunchedEffect(step) { refreshPermissionStatuses() }

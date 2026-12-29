@@ -10,6 +10,7 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import androidx.core.content.ContextCompat
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Fallback wake-word engine using the platform SpeechRecognizer when the local Vosk model
@@ -30,13 +31,20 @@ class SpeechRecognizerWakeWordEngine(
     private val mainHandler = Handler(Looper.getMainLooper())
     private var onWakeCallback: ((String) -> Unit)? = null
     private var onErrorCallback: ((String) -> Unit)? = null
+    private var onReadyCallback: (() -> Unit)? = null
+    private val readyDelivered = java.util.concurrent.atomic.AtomicBoolean(false)
     private var restartJob: Runnable? = null
     private var consecutiveErrors = 0
     private var listeningNow = false
+    private val engineGeneration = AtomicLong(0L)
 
     override val isRunning: Boolean get() = running
 
-    override fun start(onWake: (String) -> Unit, onError: (String) -> Unit) {
+    override fun start(
+        onWake: (String) -> Unit,
+        onError: (String) -> Unit,
+        onReady: () -> Unit
+    ) {
         if (running) return
         if (ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
@@ -47,20 +55,25 @@ class SpeechRecognizerWakeWordEngine(
             throw IllegalStateException("Speech recognition is not available on this device")
         }
         running = true
+        engineGeneration.incrementAndGet()
         consecutiveErrors = 0
         listeningNow = false
         onWakeCallback = onWake
         onErrorCallback = onError
-        mainHandler.post { startListening() }
+        onReadyCallback = onReady
+        readyDelivered.set(false)
+        startListening()
     }
 
     override fun stop() {
         running = false
+        engineGeneration.incrementAndGet()
         listeningNow = false
         restartJob?.let { mainHandler.removeCallbacks(it) }
         restartJob = null
         onWakeCallback = null
         onErrorCallback = null
+        onReadyCallback = null
         mainHandler.post {
             runCatching { recognizer?.stopListening() }
             runCatching { recognizer?.cancel() }
@@ -69,18 +82,21 @@ class SpeechRecognizerWakeWordEngine(
         }
     }
 
-    private fun scheduleRestart(delayMs: Long) {
-        if (!running) return
+    private fun scheduleRestart(delayMs: Long, generation: Long) {
+        if (!running || engineGeneration.get() != generation) return
         restartJob?.let { mainHandler.removeCallbacks(it) }
-        val job = Runnable { startListening() }
+        val job = Runnable {
+            if (engineGeneration.get() == generation) startListening()
+        }
         restartJob = job
         mainHandler.postDelayed(job, delayMs)
     }
 
     private fun startListening() {
         if (!running) return
+        val generation = engineGeneration.get()
         mainHandler.post {
-            if (!running) return@post
+            if (!running || engineGeneration.get() != generation) return@post
             if (listeningNow) return@post
             try {
                 if (recognizer == null) {
@@ -93,9 +109,16 @@ class SpeechRecognizerWakeWordEngine(
                     putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
                 }
                 recognizer?.setRecognitionListener(object : RecognitionListener {
+                    private fun stale(): Boolean = !running || engineGeneration.get() != generation
+
                     override fun onReadyForSpeech(params: Bundle?) {
+                        if (stale()) return
                         listeningNow = true
                         consecutiveErrors = 0
+                        // Only report ready once the platform recognizer actually owns the mic.
+                        if (readyDelivered.compareAndSet(false, true)) {
+                            onReadyCallback?.let { runCatching { it() } }
+                        }
                     }
                     override fun onBeginningOfSpeech() {}
                     override fun onRmsChanged(rmsdB: Float) {}
@@ -103,8 +126,8 @@ class SpeechRecognizerWakeWordEngine(
                     override fun onEndOfSpeech() {}
 
                     override fun onError(error: Int) {
+                        if (stale()) return
                         listeningNow = false
-                        if (!running) return
                         consecutiveErrors++
                         if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
                             val message = when (error) {
@@ -128,10 +151,11 @@ class SpeechRecognizerWakeWordEngine(
                             SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 400L
                             else -> 900L
                         }
-                        scheduleRestart(delay)
+                        scheduleRestart(delay, generation)
                     }
 
                     override fun onResults(results: Bundle?) {
+                        if (stale()) return
                         listeningNow = false
                         consecutiveErrors = 0
                         val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
@@ -142,10 +166,11 @@ class SpeechRecognizerWakeWordEngine(
                             onWakeCallback?.invoke(text)
                             return
                         }
-                        if (running) scheduleRestart(300)
+                        if (running) scheduleRestart(300, generation)
                     }
 
                     override fun onPartialResults(partialResults: Bundle?) {
+                        if (stale()) return
                         val text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                             ?.firstOrNull().orEmpty()
                         if (WakeWordMatcher.matches(text, wakePhrase)) {
@@ -157,10 +182,11 @@ class SpeechRecognizerWakeWordEngine(
 
                     override fun onEvent(eventType: Int, params: Bundle?) {}
                 })
+                listeningNow = true
                 recognizer?.startListening(intent)
             } catch (e: Exception) {
                 listeningNow = false
-                scheduleRestart(1000)
+                scheduleRestart(1000, generation)
             }
         }
     }

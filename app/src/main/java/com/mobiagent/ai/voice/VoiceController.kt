@@ -44,8 +44,7 @@ class VoiceController(private val context: Context) {
     private var ttsUnavailable = false
     private var pendingSpeech: Triple<String, String, (() -> Unit)?>? = null
     private var utteranceDone: (() -> Unit)? = null
-
-    private val utteranceId = "mobiagent_tts_utterance"
+    private val utteranceTracker = UtteranceTracker()
 
     init {
         tts = try {
@@ -76,11 +75,15 @@ class VoiceController(private val context: Context) {
             try {
                 engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(id: String?) {
-                        onMain { _speaking.value = true }
+                        onMain {
+                            if (utteranceTracker.isActive(id)) _speaking.value = true
+                        }
                     }
 
                     override fun onDone(id: String?) {
                         onMain {
+                            // Ignore callbacks from an older/flushed utterance.
+                            if (!utteranceTracker.complete(id)) return@onMain
                             _speaking.value = false
                             val done = utteranceDone
                             utteranceDone = null
@@ -91,6 +94,7 @@ class VoiceController(private val context: Context) {
                     @Deprecated("Deprecated in Java")
                     override fun onError(id: String?) {
                         onMain {
+                            if (!utteranceTracker.complete(id)) return@onMain
                             _speaking.value = false
                             _voiceNotice.value = "Voice playback failed; response is shown as text."
                             val done = utteranceDone
@@ -101,6 +105,7 @@ class VoiceController(private val context: Context) {
 
                     override fun onError(id: String?, errorCode: Int) {
                         onMain {
+                            if (!utteranceTracker.complete(id)) return@onMain
                             _speaking.value = false
                             _voiceNotice.value = "Voice playback failed ($errorCode); response is shown as text."
                             val done = utteranceDone
@@ -265,6 +270,7 @@ class VoiceController(private val context: Context) {
             _voiceNotice.value = null
         }
         utteranceDone = onDone
+        val utteranceId = utteranceTracker.start()
         _speaking.value = true
         val params = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f) }
         val result = try {
@@ -273,6 +279,7 @@ class VoiceController(private val context: Context) {
             TextToSpeech.ERROR
         }
         if (result != TextToSpeech.SUCCESS) {
+            utteranceTracker.clear()
             _speaking.value = false
             _voiceNotice.value = "Voice output could not start — response is shown as text."
             val done = utteranceDone
@@ -297,6 +304,7 @@ class VoiceController(private val context: Context) {
     fun stopSpeaking() {
         onMain {
             runCatching { tts?.stop() }
+            utteranceTracker.clear()
             _speaking.value = false
             val pendingDone = pendingSpeech?.third
             pendingSpeech = null
@@ -323,5 +331,34 @@ class VoiceController(private val context: Context) {
 
         internal fun chooseTranscript(results: List<String>?): String? =
             results?.firstOrNull { it.isNotBlank() }?.trim()?.takeIf { it.isNotBlank() }
+    }
+}
+
+/**
+ * Tracks the single active TTS utterance id so delayed onDone/onError callbacks from a previous
+ * (flushed or stopped) utterance cannot complete the current turn early.
+ */
+internal class UtteranceTracker {
+    private var generation = 0L
+    private var activeId: String? = null
+
+    fun start(): String {
+        generation++
+        val id = "mobiagent_tts_$generation"
+        activeId = id
+        return id
+    }
+
+    fun isActive(id: String?): Boolean = id != null && id == activeId
+
+    /** Returns true only when [id] is the active utterance; clears it on completion. */
+    fun complete(id: String?): Boolean {
+        if (id == null || id != activeId) return false
+        activeId = null
+        return true
+    }
+
+    fun clear() {
+        activeId = null
     }
 }

@@ -9,10 +9,21 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import com.mobiagent.ai.ui.AppRoot
 import com.mobiagent.ai.ui.HomeViewModel
+import com.mobiagent.ai.agent.AppForegroundState
 import com.mobiagent.ai.ui.theme.MobiAgentTheme
 
 class MainActivity : ComponentActivity() {
     private val viewModel: HomeViewModel by viewModels()
+
+    override fun onResume() {
+        super.onResume()
+        AppForegroundState.isVisible = true
+    }
+
+    override fun onPause() {
+        AppForegroundState.isVisible = false
+        super.onPause()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

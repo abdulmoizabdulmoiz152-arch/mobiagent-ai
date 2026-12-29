@@ -187,6 +187,11 @@ class WakeWordModelDownloader(
 ) {
     fun isInstalled(): Boolean = WakeWordModelProvisioner.isInstalled(context, spec)
 
+    /** True when the verified offline archive is packaged inside this APK. */
+    fun bundledAssetAvailable(): Boolean = runCatching {
+        context.assets.open(BUNDLED_ASSET_NAME).use { it.read() >= 0 }
+    }.getOrDefault(false)
+
     suspend fun provision(
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> }
     ): WakeWordModelProvisioner.ProvisionResult {
@@ -237,6 +242,58 @@ class WakeWordModelDownloader(
         }
     }
 
+    /**
+     * Installs the verified wake-word model bundled in the APK assets (offline, no network).
+     * Used automatically when the assistant starts so hands-free wake detection is reliable
+     * without requiring a manual download.
+     */
+    suspend fun installBundledFromAssets(): WakeWordModelProvisioner.ProvisionResult {
+        if (isInstalled()) {
+            return WakeWordModelProvisioner.ProvisionResult.Success(WakeWordModelProvisioner.modelDir(context, spec))
+        }
+        val requiredFree = spec.sizeBytes * 3 + 16L * 1024 * 1024
+        val free = freeBytesProvider(context)
+        if (free in 1 until requiredFree) {
+            return WakeWordModelProvisioner.ProvisionResult.Failure(
+                "Not enough free storage. About ${(requiredFree / (1024 * 1024))} MB is required; " +
+                    "${(free / (1024 * 1024))} MB available."
+            )
+        }
+        val zipFile = File(context.cacheDir, "wake_model_bundled.zip")
+        val staging = File(WakeWordModelProvisioner.modelRoot(context), ".staging_bundled_${System.currentTimeMillis()}")
+        try {
+            withContext(Dispatchers.IO) {
+                context.assets.open(BUNDLED_ASSET_NAME).use { input ->
+                    FileOutputStream(zipFile).use { out ->
+                        input.copyTo(out, 64 * 1024)
+                    }
+                }
+            }
+            val integrityError = withContext(Dispatchers.IO) { WakeWordArchive.verifyZipSafe(zipFile, spec) }
+            if (integrityError != null) return WakeWordModelProvisioner.ProvisionResult.Failure(integrityError)
+            val extractError = withContext(Dispatchers.IO) { WakeWordArchive.extractSafe(zipFile, staging, spec) }
+            if (extractError != null) return WakeWordModelProvisioner.ProvisionResult.Failure(extractError)
+            val extracted = File(staging, spec.name)
+            if (!WakeWordModelProvisioner.isModelDirectoryValid(extracted, spec)) {
+                return WakeWordModelProvisioner.ProvisionResult.Failure("Bundled model files were not found after extraction.")
+            }
+            val finalDir = WakeWordModelProvisioner.modelDir(context, spec)
+            finalDir.parentFile?.mkdirs()
+            if (finalDir.exists()) finalDir.deleteRecursively()
+            if (!extracted.renameTo(finalDir)) {
+                return WakeWordModelProvisioner.ProvisionResult.Failure("Could not move bundled model into its final location.")
+            }
+            return WakeWordModelProvisioner.ProvisionResult.Success(finalDir)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return WakeWordModelProvisioner.ProvisionResult.Failure("Bundled model install failed (${e.javaClass.simpleName}).")
+        } finally {
+            runCatching { zipFile.delete() }
+            runCatching { if (staging.exists()) staging.deleteRecursively() }
+        }
+    }
+
     private suspend fun downloadToFile(dest: File, onProgress: (Long, Long) -> Unit): String? {
         val request = Request.Builder().url(spec.url).header("User-Agent", "MobiAgent/2.0").build()
         val call = client.newCall(request)
@@ -275,5 +332,9 @@ class WakeWordModelDownloader(
         } catch (e: Exception) {
             "Model download failed: ${e.javaClass.simpleName}"
         }
+    }
+
+    companion object {
+        const val BUNDLED_ASSET_NAME = "vosk-model-small-en-us-0.15.zip"
     }
 }

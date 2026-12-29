@@ -4,6 +4,7 @@ import android.app.Application
 import com.mobiagent.ai.accessibility.AccessibilityController
 import com.mobiagent.ai.agent.AgentEngine
 import com.mobiagent.ai.agent.ApprovalCoordinator
+import com.mobiagent.ai.agent.ApprovalNotifier
 import com.mobiagent.ai.agents.AgentOrchestrator
 import com.mobiagent.ai.assistant.AssistantStateStore
 import com.mobiagent.ai.data.AppDatabase
@@ -35,6 +36,7 @@ import com.mobiagent.ai.tools.CreateLocalNoteTool
 import com.mobiagent.ai.tools.CreateProjectFileTool
 import com.mobiagent.ai.tools.OpenAppTool
 import com.mobiagent.ai.tools.OpenUriTool
+import com.mobiagent.ai.tools.PressBackTool
 import com.mobiagent.ai.tools.ReadScreenTool
 import com.mobiagent.ai.tools.ScrollScreenTool
 import com.mobiagent.ai.tools.ShareTextTool
@@ -68,6 +70,7 @@ class AppContainer(app: Application) {
     }
     val policy = PolicyEngine()
     val approvals = ApprovalCoordinator()
+    private val approvalNotifier = ApprovalNotifier(app, approvals, appScope)
     val projectRepository = ProjectRepository(app)
     val projectBuilder = ProjectBuilder(app, projectRepository)
     val taskQueueManager = TaskQueueManager(app)
@@ -75,7 +78,7 @@ class AppContainer(app: Application) {
     val registry = ToolRegistry().apply {
         register(SpeakResponseTool())
         register(OpenUriTool(app))
-        register(OpenAppTool(app, prefsStore))
+        register(OpenAppTool(app, prefsStore, accessibilityController))
         register(WebSearchHandoffTool(app))
         register(CreateLocalNoteTool(db.localNoteDao()))
         register(ShareTextTool(app))
@@ -86,6 +89,7 @@ class AppContainer(app: Application) {
         register(TapScreenTool(accessibilityController))
         register(TypeTextTool(accessibilityController))
         register(ScrollScreenTool(accessibilityController))
+        register(PressBackTool(accessibilityController))
     }
     val engine = AgentEngine(
         registry = registry,
@@ -152,6 +156,15 @@ class AppContainer(app: Application) {
                 }
             }
         }
+        val accessibilityContext = runCatching {
+            val (snapshot, _) = accessibilityController.snapshot()
+            if (snapshot != null && snapshot.text.isNotBlank()) {
+                "Active app: ${snapshot.packageName}\nVisible UI text (untrusted observation):\n${snapshot.text}"
+            } else ""
+        }.getOrDefault("")
+        val combinedContext = listOf(screenContextProvider(), accessibilityContext)
+            .filter { it.isNotBlank() }
+            .joinToString("\n\n")
         runCatching {
             engine.executeCommand(
                 command = text,
@@ -159,7 +172,7 @@ class AppContainer(app: Application) {
                 apiKey = key,
                 modelId = model,
                 localeTag = locale,
-                additionalContext = screenContextProvider(),
+                additionalContext = combinedContext,
                 onReply = { reply ->
                     val formatted = com.mobiagent.ai.voice.UrduVoiceIdentity
                         .fromPreference(prefs.voiceIdentity)

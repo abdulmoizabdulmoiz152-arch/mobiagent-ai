@@ -31,7 +31,11 @@ class VoskWakeWordEngine(
 
     override val isRunning: Boolean get() = running.get()
 
-    override fun start(onWake: (String) -> Unit, onError: (String) -> Unit) {
+    override fun start(
+        onWake: (String) -> Unit,
+        onError: (String) -> Unit,
+        onReady: () -> Unit
+    ) {
         if (running.get()) return
         if (ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
@@ -60,24 +64,44 @@ class VoskWakeWordEngine(
                     failure = "AudioRecord buffer unavailable"
                     return@Thread
                 }
-                record = AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                    sampleRate,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    minBuffer * 2
-                )
-                if (record.state != AudioRecord.STATE_INITIALIZED) {
-                    failure = "AudioRecord not initialized"
+                // Prefer VOICE_RECOGNITION; fall back to MIC if the device rejects it.
+                for (source in intArrayOf(MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC)) {
+                    val candidate = runCatching {
+                        AudioRecord(
+                            source,
+                            sampleRate,
+                            AudioFormat.CHANNEL_IN_MONO,
+                            AudioFormat.ENCODING_PCM_16BIT,
+                            minBuffer * 2
+                        )
+                    }.getOrNull()
+                    if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) {
+                        record = candidate
+                        break
+                    }
+                    runCatching { candidate?.release() }
+                }
+                if (record == null) {
+                    failure = "AudioRecord could not be initialized"
                     return@Thread
                 }
                 recorder = record
                 record.startRecording()
+                if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                    failure = "AudioRecord did not start recording"
+                    return@Thread
+                }
                 android.util.Log.i("MobiVoice", "Vosk model loaded; wake microphone active")
+                runCatching { onReady() }
                 val buffer = ByteArray(maxOf(4096, minBuffer))
                 while (running.get()) {
                     val read = record.read(buffer, 0, buffer.size)
-                    if (read < 0) break
+                    if (read < 0) {
+                        if (running.get()) {
+                            failure = "Wake microphone stopped unexpectedly"
+                        }
+                        break
+                    }
                     if (read == 0) continue
                     val partialOrFinal = if (recognizer.acceptWaveForm(buffer, read)) {
                         runCatching { JSONObject(recognizer.result).optString("text") }.getOrDefault("")
@@ -86,7 +110,7 @@ class VoskWakeWordEngine(
                     }
                     if (WakeWordMatcher.matches(partialOrFinal, wakePhrase)) {
                         if (wakeDelivered.compareAndSet(false, true)) {
-                            onWake(partialOrFinal)
+                            runCatching { onWake(partialOrFinal) }
                         }
                     }
                 }
@@ -113,10 +137,18 @@ class VoskWakeWordEngine(
 
     override fun stop() {
         running.set(false)
-        runCatching { recorder?.stop() }
-        thread?.let { t ->
-            runCatching { t.join(1200) }
+        val activeRecorder = recorder
+        runCatching { activeRecorder?.stop() }
+        val activeThread = thread
+        activeThread?.let { t ->
+            runCatching { t.join(700) }
+            if (t.isAlive) {
+                // Force-unblock read() on devices where stop() alone does not wake the thread.
+                runCatching { activeRecorder?.release() }
+                runCatching { t.join(300) }
+            }
         }
+        runCatching { activeRecorder?.release() }
         thread = null
         recorder = null
         wakeDelivered.set(false)

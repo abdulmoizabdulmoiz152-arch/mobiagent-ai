@@ -194,7 +194,7 @@ fun SettingsScreen(
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Wake Word (\"Hey Mobi\")", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "Model: ${WakeWordModelProvisioner.SPEC.name} · license ${WakeWordModelProvisioner.SPEC.licenseName} — not bundled in APK",
+                    "Model: ${WakeWordModelProvisioner.SPEC.name} · license ${WakeWordModelProvisioner.SPEC.licenseName} — verified archive bundled in APK (auto-installed offline on first Assistant ON)",
                     style = MaterialTheme.typography.bodySmall
                 )
                 Text(
@@ -209,25 +209,25 @@ fun SettingsScreen(
                 )
                 Text(
                     if (ui.wakeModelInstalled) "Status: installed locally (offline Vosk wake word)"
-                    else "Status: not installed — platform SpeechRecognizer fallback (may require network/Google speech service)",
+                    else "Status: not yet extracted — will install automatically from bundled APK assets on Assistant ON (or tap below now)",
                     style = MaterialTheme.typography.bodySmall,
                     fontWeight = FontWeight.SemiBold
                 )
                 if (ui.wakeModelBusy) {
-                    Text("Downloading & verifying: ${ui.wakeModelProgress}", style = MaterialTheme.typography.bodySmall)
+                    Text("Installing & verifying: ${ui.wakeModelProgress}", style = MaterialTheme.typography.bodySmall)
                 }
                 ui.wakeModelMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.tertiary) }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = viewModel::provisionWakeModel,
                         enabled = !ui.wakeModelBusy
-                    ) { Text(if (ui.wakeModelInstalled) "Re-verify / reinstall model" else "Download & install model") }
+                    ) { Text(if (ui.wakeModelInstalled) "Reinstall / verify model" else "Install model (offline bundle)") }
                     if (ui.wakeModelInstalled) {
                         OutlinedButton(onClick = viewModel::removeWakeModel, enabled = !ui.wakeModelBusy) { Text("Remove model") }
                     }
                 }
                 Text(
-                    "Provisioning is user-initiated: free-space check → download → MD5/SHA-256 verification → safe ZIP extraction. " +
+                    "Bundled offline install: extracted from APK assets → MD5/SHA-256 verification → safe ZIP extraction; manual reinstall can also download from source. " +
                         "The microphone is owned only by the active wake engine or conversation session, never both.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -353,6 +353,12 @@ fun SettingsScreen(
                             Spacer(Modifier.weight(1f))
                         }
                     }
+                }
+                if (apps.isNotEmpty()) {
+                    OutlinedButton(
+                        onClick = { allowlist = apps.map { it.packageName }.toSet() },
+                        enabled = allowlist != apps.map { it.packageName }.toSet()
+                    ) { Text("Allow all listed apps") }
                 }
                 Button(
                     onClick = { viewModel.setAppAllowlist(allowlist) },

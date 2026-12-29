@@ -2,6 +2,11 @@ package com.mobiagent.ai.wake
 
 interface LocalWakeWordEngine {
     val isRunning: Boolean
-    fun start(onWake: (String) -> Unit, onError: (String) -> Unit = {})
+    /** [onReady] fires once the microphone is actually owned and listening can begin. */
+    fun start(
+        onWake: (String) -> Unit,
+        onError: (String) -> Unit = {},
+        onReady: () -> Unit = {}
+    )
     fun stop()
 }

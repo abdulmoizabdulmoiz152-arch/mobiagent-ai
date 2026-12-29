@@ -26,6 +26,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 
 /**
@@ -37,8 +38,10 @@ import kotlin.coroutines.resume
  * pipeline as typed chat, speaks the reply through [VoiceController], and finally asks the
  * service to resume wake-word listening via [onReturnToWake].
  *
- * All state transitions are guarded to avoid the old ON/OFF oscillation loop, and only one
- * SpeechRecognizer/microphone capture is ever active per turn.
+ * Every capture/turn is tagged with a monotonically increasing generation token. Callbacks from
+ * an old, cancelled recognizer are ignored, so a late error/result can never terminate a newer
+ * turn. Only one SpeechRecognizer/microphone capture is ever active per turn and the recognizer
+ * is destroyed before wake listening resumes (single microphone owner).
  */
 class ConversationSessionManager(
     private val context: Context,
@@ -55,11 +58,14 @@ class ConversationSessionManager(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val active = AtomicBoolean(false)
     private val busy = AtomicBoolean(false)
+    private val turnGeneration = AtomicLong(0L)
+    private val captureGeneration = AtomicLong(0L)
 
     @Volatile
     private var recognizer: SpeechRecognizer? = null
     private var turnJob: Job? = null
     private var timeoutJob: Job? = null
+    private var retriedCapture = false
 
     @Volatile
     var onReturnToWake: (() -> Unit)? = null
@@ -69,11 +75,10 @@ class ConversationSessionManager(
 
     /** Activates the session in wake-gated mode; no microphone capture starts yet. */
     fun start() {
-        if (active.get()) return
-        active.set(true)
+        if (active.getAndSet(true)) return
         busy.set(false)
+        turnGeneration.incrementAndGet()
         log("session started (wake-gated)")
-        setState(AssistantState.LISTENING_FOR_WAKE_WORD)
     }
 
     fun onWake(phrase: String) {
@@ -82,43 +87,51 @@ class ConversationSessionManager(
             log("wake ignored: turn already in progress")
             return
         }
+        retriedCapture = false
+        val generation = turnGeneration.incrementAndGet()
         log("wake word detected (alias matched, len=${phrase.length})")
         setState(AssistantState.WAKE_WORD_DETECTED)
-        mainHandler.post { startCapture() }
+        // Small delay lets the wake engine release the Android audio HAL before STT opens the mic.
+        mainHandler.postDelayed({ startCapture(generation) }, WAKE_TO_CAPTURE_DELAY_MS)
     }
 
-    private fun startCapture() {
-        if (!active.get()) {
-            finishTurn()
-            return
-        }
+    private fun isTurnCurrent(generation: Long): Boolean =
+        active.get() && busy.get() && turnGeneration.get() == generation
+
+    /** Also guards against late callbacks from a previous recognizer (e.g. during a retry). */
+    private fun isCaptureCurrent(generation: Long, captureId: Long): Boolean =
+        isTurnCurrent(generation) && captureGeneration.get() == captureId
+
+    private fun startCapture(generation: Long) {
+        if (!isTurnCurrent(generation)) return
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
         ) {
             log("capture blocked: RECORD_AUDIO not granted")
             setState(AssistantState.PERMISSION_REQUIRED)
             onNotice("Microphone permission is required for voice input.")
-            finishTurn()
+            finishTurn(generation)
             return
         }
         if (!runCatching { SpeechRecognizer.isRecognitionAvailable(context) }.getOrDefault(false)) {
             log("capture blocked: SpeechRecognizer unavailable")
             setState(AssistantState.ERROR)
             onNotice("Speech recognition is not available on this device — use text input.")
-            finishTurn()
+            finishTurn(generation)
             return
         }
         try {
             destroyRecognizer()
+            val captureId = captureGeneration.incrementAndGet()
             val rec = SpeechRecognizer.createSpeechRecognizer(context)
             recognizer = rec
             rec.setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
-                    log("stt ready")
+                    if (isCaptureCurrent(generation, captureId)) log("stt ready")
                 }
 
                 override fun onBeginningOfSpeech() {
-                    log("stt speech started")
+                    if (isCaptureCurrent(generation, captureId)) log("stt speech started")
                 }
 
                 override fun onRmsChanged(rmsdB: Float) {}
@@ -126,47 +139,62 @@ class ConversationSessionManager(
                 override fun onBufferReceived(buffer: ByteArray?) {}
 
                 override fun onEndOfSpeech() {
+                    if (!isCaptureCurrent(generation, captureId)) return
                     log("stt end of speech")
-                    if (active.get() && busy.get()) {
-                        setState(AssistantState.TRANSCRIBING)
-                    }
+                    setState(AssistantState.TRANSCRIBING)
                 }
 
                 override fun onError(error: Int) {
-                    log("stt error=$error")
-                    cancelTimeout()
-                    mainHandler.post { destroyRecognizer() }
-                    if (!active.get()) {
-                        finishTurn()
+                    if (!isCaptureCurrent(generation, captureId)) {
+                        log("stt stale error ignored=$error")
                         return
                     }
+                    log("stt error=$error")
+                    cancelTimeout()
+                    destroyRecognizer()
                     val message = sttErrorMessage(error)
                     if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
                         setState(AssistantState.PERMISSION_REQUIRED)
+                        onNotice(message)
+                        finishTurn(generation)
+                        return
+                    }
+                    val transient = error == SpeechRecognizer.ERROR_AUDIO ||
+                        error == SpeechRecognizer.ERROR_CLIENT ||
+                        error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+                    if (transient && !retriedCapture) {
+                        retriedCapture = true
+                        log("stt transient error=$error; retrying capture once")
+                        mainHandler.postDelayed({
+                            if (isTurnCurrent(generation)) startCapture(generation)
+                        }, CAPTURE_RETRY_DELAY_MS)
+                        return
                     }
                     onNotice(message)
-                    finishTurn()
+                    finishTurn(generation)
                 }
 
                 override fun onResults(results: Bundle?) {
+                    if (!isCaptureCurrent(generation, captureId)) {
+                        log("stt stale results ignored")
+                        return
+                    }
                     cancelTimeout()
                     val text = firstTranscript(results)
                     log("stt results: ${if (text.isNullOrBlank()) "empty" else "len=${text.length}"}")
-                    mainHandler.post { destroyRecognizer() }
-                    if (!active.get()) {
-                        finishTurn()
-                        return
-                    }
+                    destroyRecognizer()
+                    if (!isTurnCurrent(generation)) return
                     if (text.isNullOrBlank()) {
                         onNotice("No speech recognized — say \"Hey Mobi\" and try again.")
-                        finishTurn()
+                        finishTurn(generation)
                         return
                     }
                     setState(AssistantState.TRANSCRIBING)
-                    handleFinalText(text)
+                    handleFinalText(text, generation)
                 }
 
                 override fun onPartialResults(partialResults: Bundle?) {
+                    if (!isCaptureCurrent(generation, captureId)) return
                     val text = firstTranscript(partialResults)
                     log("stt partial len=${text?.length ?: 0}")
                 }
@@ -183,27 +211,29 @@ class ConversationSessionManager(
             setState(AssistantState.CAPTURING_USER_SPEECH)
             rec.startListening(intent)
             log("stt listening started language=$language")
-            armTimeout(CAPTURE_TIMEOUT_MS)
+            armTimeout(generation, captureId)
         } catch (e: Throwable) {
             log("capture start failed: ${e.javaClass.simpleName}: ${e.message}")
-            mainHandler.post { destroyRecognizer() }
-            if (active.get()) {
+            destroyRecognizer()
+            if (isTurnCurrent(generation)) {
                 setState(AssistantState.ERROR)
                 onNotice("Could not start speech recognition — use text input.")
             }
-            finishTurn()
+            finishTurn(generation)
         }
     }
 
-    private fun armTimeout(ms: Long) {
+    private fun armTimeout(generation: Long, captureId: Long) {
         timeoutJob?.cancel()
         timeoutJob = scope.launch {
-            delay(ms)
-            if (busy.get() && active.get()) {
-                log("stt capture timed out")
-                mainHandler.post { destroyRecognizer() }
+            delay(CAPTURE_TIMEOUT_MS)
+            if (!isCaptureCurrent(generation, captureId)) return@launch
+            log("stt capture timed out")
+            mainHandler.post {
+                if (!isCaptureCurrent(generation, captureId)) return@post
+                destroyRecognizer()
                 onNotice("No speech detected — say \"Hey Mobi\" and try again.")
-                finishTurn()
+                finishTurn(generation)
             }
         }
     }
@@ -213,18 +243,24 @@ class ConversationSessionManager(
         timeoutJob = null
     }
 
-    private fun handleFinalText(text: String) {
+    private fun handleFinalText(text: String, generation: Long) {
         onUserTranscript(text)
         turnJob?.cancel()
         turnJob = scope.launch {
             try {
-                if (!active.get()) return@launch
+                if (!isTurnCurrent(generation)) return@launch
                 setState(AssistantState.PROCESSING_AI_REQUEST)
                 var reply: String? = null
-                executeCommand(text) { response ->
-                    reply = response
+                val completed = withTimeoutOrNull(COMMAND_TIMEOUT_MS) {
+                    executeCommand(text) { response -> reply = response }
+                    true
                 }
-                if (!active.get()) return@launch
+                if (!isTurnCurrent(generation)) return@launch
+                if (completed == null) {
+                    log("voice command timed out")
+                    onNotice("The request timed out — returning to wake listening.")
+                    return@launch
+                }
                 val finalReply = reply
                 if (finalReply.isNullOrBlank()) {
                     onNotice("No response was received from the assistant.")
@@ -232,30 +268,27 @@ class ConversationSessionManager(
                     onAssistantReply(finalReply)
                     setState(AssistantState.SPEAKING_RESPONSE)
                     if (ttsEnabledProvider()) {
-                        speakAndWait(finalReply)
+                        speakAndWait(finalReply, generation)
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
                 log("voice turn failed: ${e.javaClass.simpleName}: ${e.message}")
-                if (active.get()) {
+                if (isTurnCurrent(generation)) {
                     onNotice("Voice request failed — please try again or type your command.")
                 }
             } finally {
-                if (active.get()) {
-                    setState(AssistantState.RETURNING_TO_LISTENING)
-                }
-                finishTurn()
+                finishTurn(generation)
             }
         }
     }
 
-    private suspend fun speakAndWait(text: String) {
+    private suspend fun speakAndWait(text: String, generation: Long) {
         val locale = localeProvider()
         val completed = withTimeoutOrNull(TTS_TIMEOUT_MS) {
             suspendCancellableCoroutine<Boolean> { cont ->
-                if (!active.get()) {
+                if (!isTurnCurrent(generation)) {
                     if (cont.isActive) cont.resume(false)
                     return@suspendCancellableCoroutine
                 }
@@ -279,23 +312,40 @@ class ConversationSessionManager(
         }
     }
 
-    /** Ends the current turn and hands the microphone back to wake-word listening. */
-    private fun finishTurn() {
+    /**
+     * Ends the current turn and hands the microphone back to wake-word listening. Runs cleanup
+     * on the main thread after destroying the recognizer so wake capture never starts while the
+     * old speech recognizer still owns the microphone.
+     */
+    private fun finishTurn(generation: Long) {
+        if (turnGeneration.get() != generation) return
         cancelTimeout()
         turnJob = null
-        busy.set(false)
-        mainHandler.post { destroyRecognizer() }
-        if (active.get()) {
-            if (stateStore.get() != AssistantState.RETURNING_TO_LISTENING &&
-                stateStore.get() != AssistantState.PERMISSION_REQUIRED
+        val wasBusy = busy.getAndSet(false)
+        if (!wasBusy) return
+        mainHandler.post {
+            if (turnGeneration.get() != generation || !active.get()) return@post
+            destroyRecognizer()
+            val current = stateStore.get()
+            if (current != AssistantState.PERMISSION_REQUIRED &&
+                current != AssistantState.ERROR &&
+                current != AssistantState.RETURNING_TO_LISTENING &&
+                current != AssistantState.OFF
             ) {
                 setState(AssistantState.RETURNING_TO_LISTENING)
             }
+            if (current == AssistantState.PERMISSION_REQUIRED) return@post
             onReturnToWake?.invoke()
         }
     }
 
     private fun destroyRecognizer() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { destroyRecognizer() }
+            return
+        }
+        // Invalidate any callbacks belonging to the recognizer being torn down.
+        captureGeneration.incrementAndGet()
         val rec = recognizer
         recognizer = null
         if (rec != null) {
@@ -319,13 +369,15 @@ class ConversationSessionManager(
 
     fun stop() {
         active.set(false)
+        turnGeneration.incrementAndGet()
+        captureGeneration.incrementAndGet()
         busy.set(false)
         cancelTimeout()
         turnJob?.cancel()
         turnJob = null
         destroyRecognizer()
         runCatching { voice.stopSpeaking() }
-        setState(AssistantState.OFF)
+        stateStore.set(AssistantState.OFF)
         log("session stopped")
     }
 
@@ -346,7 +398,10 @@ class ConversationSessionManager(
     companion object {
         private const val TAG = "MobiVoice"
         const val CAPTURE_TIMEOUT_MS = 15_000L
-        const val TTS_TIMEOUT_MS = 30_000L
+        const val CAPTURE_RETRY_DELAY_MS = 900L
+        const val WAKE_TO_CAPTURE_DELAY_MS = 350L
+        const val COMMAND_TIMEOUT_MS = 180_000L
+        const val TTS_TIMEOUT_MS = 45_000L
 
         internal fun sttErrorMessage(error: Int): String = when (error) {
             SpeechRecognizer.ERROR_NO_MATCH,

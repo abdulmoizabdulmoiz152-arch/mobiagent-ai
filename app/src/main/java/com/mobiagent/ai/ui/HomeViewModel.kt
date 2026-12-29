@@ -408,6 +408,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
             container.approvals.cancelPending()
             container.voice.cancelListening()
             container.voice.stopSpeaking()
+            container.conversationManager.stop()
             try {
                 getApplication<android.app.Application>().stopService(android.content.Intent(getApplication(), com.mobiagent.ai.service.AssistantForegroundService::class.java))
             } catch (_: Exception) { }
@@ -707,6 +708,15 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         val generation = ++taskGeneration
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
+                val accessibilityContext = runCatching {
+                    val (snapshot, _) = container.accessibilityController.snapshot()
+                    if (snapshot != null && snapshot.text.isNotBlank()) {
+                        "Active app: ${snapshot.packageName}\nVisible UI text (untrusted observation):\n${snapshot.text}"
+                    } else ""
+                }.getOrDefault("")
+                val combinedContext = listOf(screenContext, accessibilityContext)
+                    .filter { it.isNotBlank() }
+                    .joinToString("\n\n")
                 val outcome = runCancellableCatching {
                     container.engine.executeCommand(
                         command = text,
@@ -714,7 +724,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                         apiKey = key,
                         modelId = model,
                         localeTag = locale,
-                        additionalContext = screenContext,
+                        additionalContext = combinedContext,
                         onReply = { reply ->
                             if (taskGeneration != generation) return@executeCommand
                             val formatted = UrduVoiceIdentity.fromPreference(_uiState.value.voiceIdentity)
@@ -1240,10 +1250,19 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
             }
         ) {
             val downloader = WakeWordModelDownloader(getApplication())
-            val result = downloader.provision { downloaded, total ->
-                val pct = if (total > 0) (downloaded * 100 / total).coerceIn(0, 100) else 0
-                _uiState.update {
-                    it.copy(wakeModelProgress = "$pct% (${downloaded / 1024} / ${total / 1024} KB)")
+            val fromBundle = downloader.bundledAssetAvailable()
+            if (fromBundle) {
+                _uiState.update { it.copy(wakeModelProgress = "Extracting & verifying bundled offline model…") }
+            }
+            val bundledResult = if (fromBundle) downloader.installBundledFromAssets() else null
+            val result = if (bundledResult is WakeWordModelProvisioner.ProvisionResult.Success) {
+                bundledResult
+            } else {
+                downloader.provision { downloaded, total ->
+                    val pct = if (total > 0) (downloaded * 100 / total).coerceIn(0, 100) else 0
+                    _uiState.update {
+                        it.copy(wakeModelProgress = "$pct% (${downloaded / 1024} / ${total / 1024} KB)")
+                    }
                 }
             }
             _uiState.update {
@@ -1252,7 +1271,11 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                         wakeModelBusy = false,
                         wakeModelInstalled = true,
                         wakeModelProgress = "",
-                        wakeModelMessage = "Model verified and installed. Restart Assistant ON to use offline Vosk wake word."
+                        wakeModelMessage = if (bundledResult is WakeWordModelProvisioner.ProvisionResult.Success) {
+                            "Verified bundled offline model installed. Restart Assistant ON to use Vosk wake word."
+                        } else {
+                            "Model verified and installed. Restart Assistant ON to use offline Vosk wake word."
+                        }
                     )
                     is WakeWordModelProvisioner.ProvisionResult.Failure -> it.copy(
                         wakeModelBusy = false,
@@ -1390,6 +1413,13 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         container.voice.cancelListening()
         container.voice.stopSpeaking()
         stopScreenShare()
+        runCatching {
+            getApplication<Application>().stopService(
+                android.content.Intent(getApplication(), com.mobiagent.ai.service.AssistantForegroundService::class.java)
+            )
+        }
+        container.conversationManager.stop()
+        container.stateStore.set(com.mobiagent.ai.assistant.AssistantState.OFF)
         launchSafely(
             onError = {
                 _uiState.update {

@@ -5,10 +5,12 @@ import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.mobiagent.ai.data.PreferencesStore
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
@@ -81,7 +83,9 @@ class AccessibilityController(
             context.contentResolver,
             Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
         )
-        return services != null && services.contains("${context.packageName}/.accessibility.MobiAccessibilityService")
+        return services != null && (services.contains("${context.packageName}/.accessibility.MobiAccessibilityService") ||
+            services.contains("${context.packageName}/${context.packageName}.accessibility.MobiAccessibilityService") ||
+            services.contains("MobiAccessibilityService"))
     }
 
     fun openAccessibilitySettings() {
@@ -101,14 +105,66 @@ class AccessibilityController(
 
     private fun activeRoot(): AccessibilityNodeInfo? = MobiAccessibilityService.instance?.activeRoot()
 
+    fun activePackage(): String? = runCatching { activeRoot()?.packageName?.toString() }.getOrNull()
+
+    fun isServiceConnected(): Boolean = MobiAccessibilityService.instance != null
+
     suspend fun checkGate(packageName: String?): String? =
         AccessibilitySafety.gate(packageName, allowlist(), checkServiceEnabled())
 
+    /**
+     * Waits for the accessibility service to report one of [packages] as the active window.
+     * Used after launching an app so subsequent automated taps never run against the old window.
+     */
+    suspend fun awaitForegroundPackage(
+        packages: Set<String>,
+        timeoutMs: Long = FOREGROUND_WAIT_MS,
+        pollMs: Long = 150L
+    ): Boolean {
+        if (packages.isEmpty()) return false
+        if (!checkServiceEnabled()) return false
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
+        while (true) {
+            val pkg = activePackage()
+            if (pkg != null && pkg in packages) return true
+            if (SystemClock.uptimeMillis() >= deadline) return false
+            delay(pollMs)
+        }
+    }
+
+    /**
+     * Waits briefly for the active window root to exist and passes it through the allowlist gate.
+     * A definitive gate failure (disabled service, restricted app, non-allowlisted package) is
+     * returned immediately; a missing root is retried until [timeoutMs].
+     */
+    private suspend fun awaitRootWithGate(
+        allow: Set<String>,
+        serviceEnabled: Boolean,
+        timeoutMs: Long = NODE_WAIT_MS
+    ): Pair<AccessibilityNodeInfo?, String?> {
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
+        while (true) {
+            val root = activeRoot()
+            if (root != null) {
+                val pkg = root.packageName?.toString()
+                val gate = AccessibilitySafety.gate(pkg, allow, serviceEnabled)
+                if (gate != null) return null to gate
+                return root to null
+            }
+            if (SystemClock.uptimeMillis() >= deadline) {
+                return null to "No active window is available. Open an allowlisted app first."
+            }
+            delay(120L)
+        }
+    }
+
     /** Read the currently visible accessibility tree without storing it. */
     suspend fun snapshot(): Pair<AccessibilitySnapshot?, String?> {
-        val root = activeRoot() ?: return null to "No active window is available. Open an allowlisted app first."
+        val allow = allowlist()
+        val serviceEnabled = checkServiceEnabled()
+        val (root, rootError) = awaitRootWithGate(allow, serviceEnabled, timeoutMs = 1_200L)
+        if (root == null) return null to (rootError ?: "No active window is available.")
         val pkg = root.packageName?.toString()
-        AccessibilitySafety.gate(pkg, allowlist(), checkServiceEnabled())?.let { return null to it }
         val sb = StringBuilder()
         var nodeCount = 0
         var editableCount = 0
@@ -173,58 +229,86 @@ class AccessibilityController(
         return null
     }
 
-    /** Find a visible node by text/content description or view id and click it. */
+    /** Find a visible node by text/content description or view id and click it, polling briefly for async UI. */
     suspend fun tap(target: String, byViewId: Boolean = false): AccessibilityActionResult {
-        val root = activeRoot() ?: return AccessibilityActionResult(false, "No active window is available.")
-        val pkg = root.packageName?.toString()
-        AccessibilitySafety.gate(pkg, allowlist(), checkServiceEnabled())?.let {
-            return AccessibilityActionResult(false, it)
-        }
-        val matches = findNodes(root, target, byViewId)
-        if (matches.isEmpty()) {
-            return AccessibilityActionResult(false, "Could not find \"$target\" on screen. Nothing was tapped.")
-        }
-        val clickable = matches.mapNotNull { findClickable(it) }.distinctBy { System.identityHashCode(it) }
-        if (clickable.size > 1) {
-            // Multiple identical matches: tap only if a single actionable node is unambiguous.
-            return AccessibilityActionResult(false, "Multiple matching controls found for \"$target\". Please clarify or use a view id.")
-        }
-        val node = clickable.firstOrNull() ?: matches.firstOrNull()
-        if (node == null) return AccessibilityActionResult(false, "Target control is not actionable.")
-        val ok = runCatching { node.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
-        return if (ok) {
-            AccessibilityActionResult(true, "Tapped \"$target\" in $pkg.", "ACTION_CLICK accepted by node")
-        } else {
-            AccessibilityActionResult(false, "The control \"$target\" did not accept a tap action.")
+        val allow = allowlist()
+        val serviceEnabled = checkServiceEnabled()
+        val deadline = SystemClock.uptimeMillis() + NODE_WAIT_MS
+        var lastError = "No active window is available."
+        while (true) {
+            val root = activeRoot()
+            if (root != null) {
+                val pkg = root.packageName?.toString()
+                AccessibilitySafety.gate(pkg, allow, serviceEnabled)?.let {
+                    return AccessibilityActionResult(false, it)
+                }
+                val matches = findNodes(root, target, byViewId)
+                if (matches.isNotEmpty()) {
+                    val clickable = matches.mapNotNull { findClickable(it) }.distinctBy { System.identityHashCode(it) }
+                    if (clickable.size > 1) {
+                        // Multiple identical matches: tap only if a single actionable node is unambiguous.
+                        return AccessibilityActionResult(false, "Multiple matching controls found for \"$target\". Please clarify or use a view id.")
+                    }
+                    val node = clickable.firstOrNull() ?: matches.firstOrNull()
+                    if (node == null) {
+                        lastError = "Target control is not actionable."
+                    } else {
+                        val ok = runCatching { node.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
+                        if (ok) {
+                            return AccessibilityActionResult(true, "Tapped \"$target\" in $pkg.", "ACTION_CLICK accepted by node")
+                        }
+                        lastError = "The control \"$target\" did not accept a tap action."
+                    }
+                } else {
+                    lastError = "Could not find \"$target\" on screen. Nothing was tapped."
+                }
+            } else {
+                lastError = "No active window is available."
+            }
+            if (SystemClock.uptimeMillis() >= deadline) return AccessibilityActionResult(false, lastError)
+            delay(150L)
         }
     }
 
-    /** Type text into an editable node, optionally selected by hint/label. */
+    /** Type text into an editable node, optionally selected by hint/label, polling briefly for async UI. */
     suspend fun typeText(target: String?, text: String): AccessibilityActionResult {
-        val root = activeRoot() ?: return AccessibilityActionResult(false, "No active window is available.")
-        val pkg = root.packageName?.toString()
-        AccessibilitySafety.gate(pkg, allowlist(), checkServiceEnabled())?.let {
-            return AccessibilityActionResult(false, it)
-        }
-        val node: AccessibilityNodeInfo? = if (target.isNullOrBlank()) {
-            findFirstEditable(root)
-        } else {
-            findNodes(root, target, false).firstOrNull { it.isEditable } ?: findNodes(root, target, false).firstOrNull()?.let { findEditableChild(it) }
-        }
-        if (node == null) {
-            return AccessibilityActionResult(false, "No editable field found${if (target != null) " for \"$target\"" else ""}.")
-        }
-        val ok = runCatching {
-            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-            val args = Bundle().apply {
-                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        val allow = allowlist()
+        val serviceEnabled = checkServiceEnabled()
+        val deadline = SystemClock.uptimeMillis() + NODE_WAIT_MS
+        var lastError = "No active window is available."
+        while (true) {
+            val root = activeRoot()
+            if (root != null) {
+                val pkg = root.packageName?.toString()
+                AccessibilitySafety.gate(pkg, allow, serviceEnabled)?.let {
+                    return AccessibilityActionResult(false, it)
+                }
+                val node: AccessibilityNodeInfo? = if (target.isNullOrBlank()) {
+                    findFirstEditable(root)
+                } else {
+                    findNodes(root, target, false).firstOrNull { it.isEditable }
+                        ?: findNodes(root, target, false).firstOrNull()?.let { findEditableChild(it) }
+                }
+                if (node == null) {
+                    lastError = "No editable field found${if (target != null) " for \"$target\"" else ""}."
+                } else {
+                    val ok = runCatching {
+                        node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                        val args = Bundle().apply {
+                            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+                        }
+                        node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                    }.getOrDefault(false)
+                    if (ok) {
+                        return AccessibilityActionResult(true, "Entered text into a field in $pkg.", "ACTION_SET_TEXT accepted")
+                    }
+                    lastError = "The field did not accept text input."
+                }
+            } else {
+                lastError = "No active window is available."
             }
-            node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-        }.getOrDefault(false)
-        return if (ok) {
-            AccessibilityActionResult(true, "Entered text into a field in $pkg.", "ACTION_SET_TEXT accepted")
-        } else {
-            AccessibilityActionResult(false, "The field did not accept text input.")
+            if (SystemClock.uptimeMillis() >= deadline) return AccessibilityActionResult(false, lastError)
+            delay(150L)
         }
     }
 
@@ -240,11 +324,11 @@ class AccessibilityController(
     private fun findEditableChild(node: AccessibilityNodeInfo): AccessibilityNodeInfo? = findFirstEditable(node)
 
     suspend fun scroll(backward: Boolean): AccessibilityActionResult {
-        val root = activeRoot() ?: return AccessibilityActionResult(false, "No active window is available.")
+        val allow = allowlist()
+        val serviceEnabled = checkServiceEnabled()
+        val (root, rootError) = awaitRootWithGate(allow, serviceEnabled)
+        if (root == null) return AccessibilityActionResult(false, rootError ?: "No active window is available.")
         val pkg = root.packageName?.toString()
-        AccessibilitySafety.gate(pkg, allowlist(), checkServiceEnabled())?.let {
-            return AccessibilityActionResult(false, it)
-        }
         val scrollable = findScrollable(root) ?: root
         val action = if (backward) AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD else AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
         val ok = runCatching { scrollable.performAction(action) }.getOrDefault(false)
@@ -252,6 +336,23 @@ class AccessibilityController(
             AccessibilityActionResult(true, "Scrolled ${if (backward) "up" else "down"} in $pkg.", "Scroll action accepted")
         } else {
             AccessibilityActionResult(false, "This screen could not be scrolled.")
+        }
+    }
+
+    /** Navigates back one screen using the system Accessibility global back action. */
+    suspend fun pressBack(): AccessibilityActionResult {
+        val allow = allowlist()
+        val serviceEnabled = checkServiceEnabled()
+        val (root, rootError) = awaitRootWithGate(allow, serviceEnabled)
+        if (root == null) return AccessibilityActionResult(false, rootError ?: "No active window is available.")
+        val pkg = root.packageName?.toString()
+        val service = MobiAccessibilityService.instance
+            ?: return AccessibilityActionResult(false, "Accessibility service is not connected.")
+        val ok = service.performBack()
+        return if (ok) {
+            AccessibilityActionResult(true, "Pressed Back in $pkg.", "GLOBAL_ACTION_BACK accepted")
+        } else {
+            AccessibilityActionResult(false, "Android rejected the Back action.")
         }
     }
 
@@ -308,5 +409,10 @@ class AccessibilityController(
 
     fun unregisterEventHandler(key: String) {
         eventHandlers.remove(key)
+    }
+
+    companion object {
+        const val NODE_WAIT_MS = 2_500L
+        const val FOREGROUND_WAIT_MS = 4_000L
     }
 }

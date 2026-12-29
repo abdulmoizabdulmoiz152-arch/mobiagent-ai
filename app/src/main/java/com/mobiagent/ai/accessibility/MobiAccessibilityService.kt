@@ -28,7 +28,17 @@ class MobiAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    fun activeRoot(): AccessibilityNodeInfo? = runCatching { rootInActiveWindow }.getOrNull()
+    fun activeRoot(): AccessibilityNodeInfo? {
+        val direct = runCatching { rootInActiveWindow }.getOrNull()
+        if (direct != null) return direct
+        // Fallback to the focused/active window when rootInActiveWindow is temporarily null
+        // during an app transition (common right after a launch intent).
+        return runCatching {
+            val all = windows
+            val preferred = all.firstOrNull { it.isActive || it.isFocused } ?: all.firstOrNull()
+            preferred?.root
+        }.getOrNull()
+    }
 
     fun performBack(): Boolean = runCatching { performGlobalAction(GLOBAL_ACTION_BACK) }.getOrDefault(false)
 

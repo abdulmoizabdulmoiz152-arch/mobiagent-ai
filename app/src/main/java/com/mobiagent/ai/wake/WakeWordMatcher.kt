@@ -9,7 +9,10 @@ object WakeWordMatcher {
         "hey mobby", "hi mobby",
         "hey mobbi", "hi mobbi",
         "hey mobile", "hi mobile",
-        "hey mabi", "hi mabi"
+        "hey mabi", "hi mabi",
+        "hey mobee", "hi mobee",
+        "hey mo be", "hey mo bee", "hey mo bye",
+        "hey mo bi", "hi mo bi"
     )
 
     fun normalize(text: String): String = text.lowercase()

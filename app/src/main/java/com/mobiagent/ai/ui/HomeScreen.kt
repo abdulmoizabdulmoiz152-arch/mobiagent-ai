@@ -55,9 +55,11 @@ fun HomeScreen(
     val context = LocalContext.current
 
     val assistantPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) viewModel.toggleAssistant(true) else viewModel.onMicDenied()
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        val micGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        if (micGranted) viewModel.toggleAssistant(true) else viewModel.onMicDenied()
     }
 
     Column(
@@ -94,11 +96,17 @@ fun HomeScreen(
                     Button(
                         onClick = {
                             val turningOn = !ui.assistantOn
-                            if (turningOn &&
-                                ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
+                            val micGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
                                 PackageManager.PERMISSION_GRANTED
-                            ) {
-                                assistantPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            val notifMissing = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
+                                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+                                PackageManager.PERMISSION_GRANTED
+                            if (turningOn && (!micGranted || notifMissing)) {
+                                val permissions = buildList {
+                                    if (!micGranted) add(Manifest.permission.RECORD_AUDIO)
+                                    if (notifMissing) add(Manifest.permission.POST_NOTIFICATIONS)
+                                }.toTypedArray()
+                                assistantPermissionLauncher.launch(permissions)
                             } else {
                                 viewModel.toggleAssistant(turningOn)
                             }

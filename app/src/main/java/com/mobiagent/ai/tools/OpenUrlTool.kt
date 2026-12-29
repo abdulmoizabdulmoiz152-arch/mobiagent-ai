@@ -3,6 +3,7 @@ package com.mobiagent.ai.tools
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import com.mobiagent.ai.accessibility.AccessibilityController
 import com.mobiagent.ai.data.LocalNoteDao
 import com.mobiagent.ai.data.LocalNoteEntity
 import com.mobiagent.ai.data.PreferencesStore
@@ -58,7 +59,8 @@ class OpenUriTool(private val context: Context) : DeviceTool {
 /** Launches an installed app only when it is selected in the user's MobiAgent allowlist (R1). */
 class OpenAppTool(
     private val context: Context,
-    private val prefsStore: PreferencesStore
+    private val prefsStore: PreferencesStore,
+    private val accessibilityController: AccessibilityController? = null
 ) : DeviceTool {
     override val descriptor = ToolDescriptor(
         id = "open_app",
@@ -139,11 +141,29 @@ class OpenAppTool(
         return try {
             launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(launchIntent)
-            ToolResult(
-                success = true,
-                message = "Launched ${app.ifEmpty { target }} (launch intent accepted).",
-                evidence = "Launch intent started for allowlisted package $target"
-            )
+            val controller = accessibilityController
+            if (controller != null && controller.isServiceConnected()) {
+                val observed = controller.awaitForegroundPackage(setOf(target))
+                if (observed) {
+                    ToolResult(
+                        success = true,
+                        message = "Opened ${app.ifEmpty { target }}.",
+                        evidence = "Foreground package verified by Accessibility: $target"
+                    )
+                } else {
+                    ToolResult(
+                        success = false,
+                        message = "Launch intent was sent for $target but the app did not appear in the foreground. Nothing was tapped or typed.",
+                        errorCode = ToolErrorCode.POSTCONDITION_NOT_MET
+                    )
+                }
+            } else {
+                ToolResult(
+                    success = true,
+                    message = "Launched ${app.ifEmpty { target }} (launch intent accepted; enable Accessibility to verify the foreground app).",
+                    evidence = "Launch intent started for allowlisted package $target; foreground not observed (Accessibility unavailable)"
+                )
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

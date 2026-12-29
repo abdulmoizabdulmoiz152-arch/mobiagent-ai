@@ -181,3 +181,43 @@ class ScrollScreenTool(private val controller: AccessibilityController) : Device
         }
     }
 }
+
+/** Navigates back one screen in the active allowlisted app via Accessibility global back. */
+class PressBackTool(private val controller: AccessibilityController) : DeviceTool {
+    override val descriptor = ToolDescriptor(
+        id = "press_back",
+        displayName = "Press Back",
+        description = "Navigate back one screen in the active allowlisted app using Android's global Back action.",
+        inputHint = "{}",
+        requiredArgs = emptyList(),
+        risk = RiskLevel.R2_LOCAL_WRITE,
+        requiresConfirmation = false,
+        expectedPostcondition = "GLOBAL_ACTION_BACK accepted by the Accessibility service."
+    )
+
+    override fun validate(arguments: JSONObject): String? {
+        if (!controller.checkServiceEnabled()) return "Accessibility service is not enabled. Enable it in Android Settings."
+        return null
+    }
+
+    override suspend fun execute(arguments: JSONObject): ToolResult {
+        validate(arguments)?.let { return ToolResult(false, it, errorCode = ToolErrorCode.PERMISSION_REQUIRED) }
+        return try {
+            val result = controller.pressBack()
+            val denied = result.message.contains("allowlist", ignoreCase = true) ||
+                result.message.contains("blocked", ignoreCase = true) ||
+                result.message.contains("not enabled", ignoreCase = true) ||
+                result.message.contains("not connected", ignoreCase = true)
+            ToolResult(
+                success = result.success,
+                message = result.message,
+                evidence = result.evidence.ifBlank { null },
+                errorCode = if (result.success) null else if (denied) ToolErrorCode.PERMISSION_REQUIRED else ToolErrorCode.PLATFORM_UNSUPPORTED
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            ToolResult(false, "Could not press Back (${e.javaClass.simpleName}).", errorCode = ToolErrorCode.INTERNAL_ERROR)
+        }
+    }
+}
