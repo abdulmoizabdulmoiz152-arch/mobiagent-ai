@@ -9,9 +9,11 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.mobiagent.ai.MobiAgentApplication
 import com.mobiagent.ai.MainActivity
@@ -52,17 +54,39 @@ class AssistantForegroundService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            container.stateStore.set(AssistantState.PERMISSION_REQUIRED)
+        if (!::container.isInitialized) {
             stopSelf()
             return START_NOT_STICKY
         }
+        val micGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
         container.stateStore.set(AssistantState.STARTING)
+        // Always call startForeground immediately after startForegroundService() to satisfy
+        // Android 12+ FGS-start rules. If the microphone permission is missing we must NOT
+        // claim the microphone FGS type; we still post a plain foreground notification, then
+        // stop cleanly. Returning without startForeground here crashes the app on Android 12
+        // with ForegroundServiceDidNotStartInTimeException.
         try {
-            startForeground(NOTIFICATION_ID, buildNotification("Starting…"))
+            val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && micGranted) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
+                0
+            }
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                buildNotification(if (micGranted) "Starting…" else "Microphone permission required"),
+                type
+            )
             foregroundStarted = true
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
+            android.util.Log.e("AssistantFGS", "startForeground failed: ${e.javaClass.simpleName}: ${e.message}", e)
             container.stateStore.set(AssistantState.ERROR)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (!micGranted) {
+            container.stateStore.set(AssistantState.PERMISSION_REQUIRED)
             stopSelf()
             return START_NOT_STICKY
         }
@@ -85,7 +109,13 @@ class AssistantForegroundService : Service() {
     }
 
     override fun onDestroy() {
-        stopAssistant()
+        if (::container.isInitialized) {
+            runCatching { stopAssistant() }
+        }
+        if (foregroundStarted) {
+            runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+            foregroundStarted = false
+        }
         serviceScope.cancel()
         super.onDestroy()
     }

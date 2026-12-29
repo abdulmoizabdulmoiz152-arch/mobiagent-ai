@@ -272,7 +272,16 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
             container.stateStore.state.collect { state ->
                 _uiState.update { current ->
                     current.copy(
-                        assistantOn = state != com.mobiagent.ai.assistant.AssistantState.OFF,
+                        assistantOn = when (state) {
+                            com.mobiagent.ai.assistant.AssistantState.STARTING,
+                            com.mobiagent.ai.assistant.AssistantState.ACTIVE,
+                            com.mobiagent.ai.assistant.AssistantState.LISTENING_WAKE,
+                            com.mobiagent.ai.assistant.AssistantState.LISTENING_USER,
+                            com.mobiagent.ai.assistant.AssistantState.THINKING,
+                            com.mobiagent.ai.assistant.AssistantState.SPEAKING,
+                            com.mobiagent.ai.assistant.AssistantState.RECONNECTING -> true
+                            else -> false
+                        },
                         statusLine = when (state) {
                             com.mobiagent.ai.assistant.AssistantState.OFF -> "OFF — assistant inactive"
                             com.mobiagent.ai.assistant.AssistantState.STARTING -> "STARTING — activating assistant"
@@ -317,12 +326,25 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
 
     fun toggleAssistant(on: Boolean) {
         if (on) {
-            val status = if (_uiState.value.hasApiKey) {
-                "READY — type or speak a command"
-            } else {
-                "SETUP NEEDED — add a Gemini API key in Settings"
+            // Never start a microphone foreground service without runtime permission: on
+            // Android 12 that crashes with ForegroundServiceDidNotStartInTimeException.
+            if (androidx.core.content.ContextCompat.checkSelfPermission(
+                    getApplication(),
+                    android.Manifest.permission.RECORD_AUDIO
+                ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) {
+                container.stateStore.set(com.mobiagent.ai.assistant.AssistantState.PERMISSION_REQUIRED)
+                _uiState.update {
+                    it.copy(
+                        assistantOn = false,
+                        statusLine = "PERMISSION REQUIRED — allow microphone access, then tap Turn ON"
+                    )
+                }
+                return
             }
-            container.stateStore.set(com.mobiagent.ai.assistant.AssistantState.ACTIVE)
+            if (container.stateStore.get() != com.mobiagent.ai.assistant.AssistantState.OFF) return
+            val status = "STARTING — activating assistant"
+            container.stateStore.set(com.mobiagent.ai.assistant.AssistantState.STARTING)
             val intent = android.content.Intent(getApplication(), com.mobiagent.ai.service.AssistantForegroundService::class.java)
             try {
                 if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {

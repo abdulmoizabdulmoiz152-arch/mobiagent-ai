@@ -30,20 +30,33 @@ class AudioCapturePipeline(
             AudioFormat.ENCODING_PCM_16BIT
         )
         if (minBuffer <= 0) return false
-        val r = AudioRecord(
-            MediaRecorder.AudioSource.MIC,
-            sampleRate,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            minBuffer * 2
-        )
+        val r = try {
+            AudioRecord(
+                MediaRecorder.AudioSource.MIC,
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                minBuffer * 2
+            )
+        } catch (e: Throwable) {
+            android.util.Log.e("AudioCapture", "AudioRecord init failed: ${e.javaClass.simpleName}: ${e.message}", e)
+            return false
+        }
         if (r.state != AudioRecord.STATE_INITIALIZED) {
             r.release()
             return false
         }
         recorder = r
         running.set(true)
-        r.startRecording()
+        try {
+            r.startRecording()
+        } catch (e: Throwable) {
+            android.util.Log.e("AudioCapture", "startRecording failed", e)
+            running.set(false)
+            r.release()
+            recorder = null
+            return false
+        }
         thread = Thread {
             val buffer = ShortArray(minBuffer)
             while (running.get()) {

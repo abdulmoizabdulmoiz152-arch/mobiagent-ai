@@ -50,20 +50,10 @@ fun HomeScreen(
     val steps by viewModel.latestSteps.collectAsState()
     val context = LocalContext.current
 
-    val permissionLauncher = rememberLauncherForActivityResult(
+    val assistantPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) viewModel.startListening() else viewModel.onMicDenied()
-    }
-
-    val onMicClick: () -> Unit = {
-        if (ui.isListening) {
-            viewModel.stopListening()
-        } else if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-            viewModel.startListening()
-        } else {
-            permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-        }
+        if (granted) viewModel.toggleAssistant(true) else viewModel.onMicDenied()
     }
 
     Column(
@@ -105,7 +95,17 @@ fun HomeScreen(
                     }
                 }
                 Button(
-                    onClick = { viewModel.toggleAssistant(!ui.assistantOn) },
+                    onClick = {
+                        val turningOn = !ui.assistantOn
+                        if (turningOn &&
+                            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
+                            PackageManager.PERMISSION_GRANTED
+                        ) {
+                            assistantPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        } else {
+                            viewModel.toggleAssistant(turningOn)
+                        }
+                    },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(64.dp),
@@ -205,7 +205,7 @@ fun HomeScreen(
         // Conversation
         if (ui.messages.isEmpty()) {
             Text(
-                if (ui.assistantOn) "Type a command below or tap Push to talk." else "Turn Assistant ON to begin. Voice requires microphone permission; text mode never does.",
+                if (ui.assistantOn) "Hands-free is active — say \"Hey Mobi\", or type below." else "Turn Assistant ON to begin. Voice requires microphone permission; text mode never does.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -235,9 +235,6 @@ fun HomeScreen(
                 onClick = viewModel::submitCommand,
                 enabled = ui.assistantOn && !ui.thinking && ui.draftCommand.isNotBlank()
             ) { Text(if (ui.thinking) "Working…" else "Send") }
-            OutlinedButton(onClick = onMicClick, enabled = ui.assistantOn && !ui.thinking) {
-                Text(if (ui.isListening) "⏹ Stop mic" else "🎤 Push to talk")
-            }
             if (ui.thinking || ui.isSpeaking || ui.isListening) {
                 TextButton(onClick = viewModel::stopTask) { Text("Stop") }
             }

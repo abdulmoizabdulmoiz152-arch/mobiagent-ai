@@ -279,8 +279,11 @@ class ConversationSessionManager(
                 stateStore.set(AssistantState.LISTENING_USER)
             }
         }
-        if (c.start()) {
+        val ok = runCatching { c.start() }.getOrDefault(false)
+        if (ok) {
             capture = c
+        } else {
+            stopCapture()
         }
     }
 
