@@ -1,6 +1,6 @@
 # MobiAgent AI V2 — PRD Requirements Traceability
 
-Date: 2026-12-29
+Date: 2026-12-30 (voice repair phase)
 Branch: `feature/v2-always-on-screen-agent`
 Device target: Nokia 3.4, Android 12, 4GB RAM (physical verification pending)
 
@@ -8,12 +8,12 @@ Status legend: COMPLETE (implemented + automated verified), PARTIALLY COMPLETE, 
 
 | Req ID | Original PRD Ref | Expanded PRD Ref | Current Status | Evidence | Required Action | Final Test |
 |---|---|---|---|---|---|---|
-| R01 | §4.2 ON/OFF control | Directive §4 | COMPLETE | `HomeScreen.kt` large central button, `HomeViewModel.toggleAssistant`, state mapping fixed | None | Unit/model compile; device tap pending |
+| R01 | §4.2 ON/OFF control | Directive §9 | COMPLETE (code) | `HomeScreen.kt` large 200dp circular central ON/OFF control, `HomeViewModel.toggleAssistant`, state mapping fixed | Device confirm | Device tap pending |
 | R02 | §4.1 lifecycle states | Directive §4 | COMPLETE | `AssistantState`, `AssistantStateStore`, service state collection | None | State mapping unit test |
 | R03 | §4.2 FGS notification | Directive §3 | COMPLETE | `AssistantForegroundService` startForeground with type, Stop action | None | Service lifecycle device test pending |
 | R04 | §4.2 crash-free startup | Directive §3 | COMPLETE (code + tests) | Root cause: early return before startForeground on missing permission → Android 12 FGS timeout crash. Fixed via permission gating + ServiceCompat.startForeground + explicit type | Device confirm | Crash regression tests |
-| R05 | §4.3 hands-free voice | Directive §5 | PARTIALLY COMPLETE | Wake engine + Live session implemented; live network audio NOT VERIFIED without API key/device | Device + API key test | Device wake-word test |
-| R06 | §4.3 push-to-talk removed | Directive §5 | COMPLETE | Push-to-talk button removed from HomeScreen; text Send retained | None | UI inspection |
+| R05 | §4.3 hands-free voice | Directive §5/§6 | PARTIALLY COMPLETE (code) | Voice pipeline rewritten: wake -> Android STT capture -> existing working Gemini generateContent AI path -> TTS -> return to wake. Visible transcript via VoiceUiEvent. Replaces broken Gemini Live dependency. Device audio NOT VERIFIED | Device confirm | Device wake-word + voice test |
+| R06 | §4.3 push-to-talk removed | Directive §5/§9 | COMPLETE | Push-to-talk button removed from HomeScreen; text Send always available; approved owner decision supersedes original PRD PTT/invisible-wake restrictions (user-activated visible foreground wake-word assistant documented) | None | UI inspection |
 | R07 | §4.4 text input | Directive §4 | COMPLETE | HomeScreen composer + HomeViewModel.submitCommand | None | Unit tests |
 | R08 | §4.5 TTS responses | Directive §5 | PARTIALLY COMPLETE | VoiceController TTS + Urdu wiring; actual audio NOT DEVICE VERIFIED | Device test | Audible response test |
 | R09 | §5 Voice Studio | Directive §6 | PARTIALLY COMPLETE | Voice settings UI + voices | Device verification | UI walkthrough |
@@ -49,4 +49,7 @@ Status legend: COMPLETE (implemented + automated verified), PARTIALLY COMPLETE, 
 | R39 | Automated tests | Directive §9 | COMPLETE | 114 unit tests pass (`testDebugUnitTest`) | Add device tests if emulator available | CI test log |
 | R40 | APK build + artifact | Directive §11 | IN PROGRESS (CI) | GitHub Actions workflow updated artifact name `MobiAgent_AI_V2_COMPLETE_FINAL_APK` | Confirm green run/artifact | CI run URL |
 | R41 | Physical device verification | Directive §9 | BLOCKED | No Nokia 3.4 / Android 12 device or emulator available in environment | Owner runs device test guide | Device report |
-| R42 | Live provider verification | Directive §6 M09 | BLOCKED | No Gemini API key available to agent | Owner supplies key in Settings | Live test |
+| R42 | Live provider verification | Directive §6 M09 | BLOCKED | No Gemini API key available to agent (owner reports typed Gemini test works on device) | Owner supplies key in Settings | Live test |
+| R43 | Voice state machine | Directive §4 | COMPLETE (code + unit tests) | `AssistantState` expanded to required states; `AssistantStateMachine` transition table; `ConversationSessionManager` rewritten with guarded transitions, single recognizer, timeout, error messages | Device confirm | `V2VoicePipelineTest` |
+| R44 | Voice failure diagnosis | Directive §3 | COMPLETE (code) | Root cause: voice path used separate Gemini Live WebSocket with hardcoded `gemini-2.0-flash-live-001` (not user's working generateContent model), no UI transcript wiring, and wake fallback hot-restarted; fixed by unified STT->generateContent->TTS pipeline and stable wake engine | Device confirm | Owner spoken test |
+| R45 | Wake-word aliases | Directive §5 | COMPLETE (unit tested) | `WakeWordMatcher` accepts Hey/Hi Mobi and recognizer spellings (mobi/moby/mobile/mobbi/mabi); Vosk model unchanged (Apache 2.0, full SHA-256) | Device confirm | Device spoken "Hey Mobi"/"Hi Mobi" |

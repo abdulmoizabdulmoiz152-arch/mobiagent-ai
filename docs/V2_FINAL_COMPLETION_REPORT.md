@@ -2,7 +2,7 @@
 
 Date: 2026-12-29
 Branch: `feature/v2-always-on-screen-agent`
-Final implementation commit: `794d87578ab69d311c5b9a65aea9377df3ce34d5`
+Voice repair commit: pending push (see GitHub run URL in section 16)
 
 ## 1. Original PRD audit
 Read `MOBIAGENT_AI_MASTER_PACKAGE/docs/01_PRODUCT_PRD.md` completely. All 19 sections reviewed. UI spec `07_UI_UX_SPECIFICATION.md` consulted. Note: the PRD MVP originally specified push-to-talk and no always-on listener; the owner's later directives (always-on hands-free "Hey Mobi", central ON/OFF) supersede that MVP scope.
@@ -83,3 +83,37 @@ Install: download the artifact ZIP, extract `MobiAgent_AI_V2_FINAL.apk`, enable 
 
 ## Honest completion percentage
 Verified by automated tests + build + CI artifact: ~70%. Full 100% cannot be claimed until physical-device tests and live-provider tests are performed by the owner.
+
+
+## 18. Voice repair phase (post-device-test)
+
+Owner device test showed typed Gemini chat worked but voice produced no transcript, "Hi Mobi" had no response, and listening state flickered.
+
+### Actual diagnosis
+1. Voice used a separate Gemini **Live** WebSocket path (`ConversationSessionManager` + `GeminiLiveAdapter`) with model forced to hardcoded `gemini-2.0-flash-live-001`, unrelated to the owner's working `generateContent` model — connection failure drove ERROR -> restart wake -> visible ON/OFF loop.
+2. Live transcriptions were only appended to an internal StringBuilder and never emitted to the Chat UI, so no transcript appeared.
+3. When the Vosk model was not installed, the SpeechRecognizer wake fallback restarted every 300–600ms with no error limit, causing microphone/state churn; Vosk failures were silent so the UI could show listening while the engine was dead.
+4. Wake matcher accepted only exact "hey mobi", rejecting owner's "Hi Mobi" and common recognizer spellings.
+5. Home control was a rectangular button, not the approved large circular control.
+
+### Changes
+- `ConversationSessionManager` rewritten: wake -> Android SpeechRecognizer one-shot capture (15s timeout) -> existing `AgentEngine.executeCommand`/Gemini `generateContent` path (same as working typed chat) -> `VoiceController` TTS (30s timeout) -> return to wake. Single recognizer per turn, destroyed after each turn, guarded state transitions, user-facing errors, detailed non-sensitive logs under tag `MobiVoice`.
+- `AssistantState` now uses the required logical states; `AssistantStateMachine` defines valid transitions with unit tests.
+- `ConversationSessionManager` emits `VoiceUiEvent.UserSaid/AssistantSaid/Notice`; `HomeViewModel` appends spoken user commands and assistant replies into the visible Chat conversation.
+- Wake engine: Vosk failure now surfaces via `onError` (no false listening); SpeechRecognizer fallback caps consecutive errors (5) and backs off; only one engine start; wake callbacks posted to main thread; turn-in-progress guard prevents duplicate wake/capture.
+- `WakeWordMatcher` accepts "Hey Mobi", "Hi Mobi" and common recognizer spellings (mobi/moby/mobile/mobbi/mabi); `WakeWordMatcher.commandAfterWake` uses earliest alias. Vosk model spec unchanged: vosk-model-small-en-us-0.15, Apache 2.0, MD5 `09ab50ccd62b674cbaa231b825f9c1cb`, SHA-256 `30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498`, 41,205,931 bytes.
+- Home: large 200dp circular central ON/OFF button with ON/OFF/STARTING/ERROR/PERMISSION states and real service control; text Send remains always available (PRD §4.4) so typed chat is preserved even if voice init fails.
+- Note: offline Vosk model is English-only; spoken Urdu/English conversation uses Android SpeechRecognizer with selected locale (ur-PK/en-US) and TTS fallback; if device lacks Urdu STT/TTS, a clear notice is shown. Vosk wake word is English-only.
+
+### Tests
+- 120 unit tests pass (6 new voice pipeline tests: wake aliases, state machine happy/invalid transitions, state store, STT errors).
+- Physical microphone/wake/TTS still NOT DEVICE VERIFIED until owner tests the new APK.
+
+### Simple owner spoken test (no tools needed)
+1. Install the new APK, open MobiAgent, finish onboarding, grant Microphone permission.
+2. In Settings optionally download the offline wake-word model (recommended for reliable wake detection).
+3. On Home tap the big circle once -> it should show STARTING then ON and "LISTENING FOR HEY MOBI".
+4. Say "Hey Mobi" (or "Hi Mobi"), wait for "listening to you", then say "What is the capital of France?".
+5. Expect: your words appear in chat, the answer appears, you hear it spoken, then the assistant returns to waiting for "Hey Mobi".
+6. Say "Hey Mobi" again and ask another question without pressing any button.
+7. Tap the big circle again to turn OFF; it should stop listening.

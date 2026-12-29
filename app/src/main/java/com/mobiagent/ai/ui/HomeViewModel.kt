@@ -58,6 +58,7 @@ data class ChatMessage(
 
 data class AgentUiState(
     val assistantOn: Boolean = false,
+    val assistantState: com.mobiagent.ai.assistant.AssistantState = com.mobiagent.ai.assistant.AssistantState.OFF,
     val statusLine: String = "OFF — assistant inactive",
     val hasApiKey: Boolean = false,
     val modelId: String = "gemini-3.5-flash-lite",
@@ -268,35 +269,72 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                 _uiState.update { it.copy(voiceNotice = notice) }
             }
         }
+        container.screenContextProvider = { _uiState.value.screenAnalysisSummary.orEmpty() }
         launchSafely {
             container.stateStore.state.collect { state ->
                 _uiState.update { current ->
                     current.copy(
+                        assistantState = state,
                         assistantOn = when (state) {
                             com.mobiagent.ai.assistant.AssistantState.STARTING,
-                            com.mobiagent.ai.assistant.AssistantState.ACTIVE,
-                            com.mobiagent.ai.assistant.AssistantState.LISTENING_WAKE,
-                            com.mobiagent.ai.assistant.AssistantState.LISTENING_USER,
-                            com.mobiagent.ai.assistant.AssistantState.THINKING,
-                            com.mobiagent.ai.assistant.AssistantState.SPEAKING,
-                            com.mobiagent.ai.assistant.AssistantState.RECONNECTING -> true
+                            com.mobiagent.ai.assistant.AssistantState.INITIALIZING,
+                            com.mobiagent.ai.assistant.AssistantState.LISTENING_FOR_WAKE_WORD,
+                            com.mobiagent.ai.assistant.AssistantState.WAKE_WORD_DETECTED,
+                            com.mobiagent.ai.assistant.AssistantState.CAPTURING_USER_SPEECH,
+                            com.mobiagent.ai.assistant.AssistantState.TRANSCRIBING,
+                            com.mobiagent.ai.assistant.AssistantState.PROCESSING_AI_REQUEST,
+                            com.mobiagent.ai.assistant.AssistantState.SPEAKING_RESPONSE,
+                            com.mobiagent.ai.assistant.AssistantState.RETURNING_TO_LISTENING -> true
                             else -> false
                         },
                         statusLine = when (state) {
                             com.mobiagent.ai.assistant.AssistantState.OFF -> "OFF — assistant inactive"
                             com.mobiagent.ai.assistant.AssistantState.STARTING -> "STARTING — activating assistant"
-                            com.mobiagent.ai.assistant.AssistantState.ACTIVE,
-                            com.mobiagent.ai.assistant.AssistantState.LISTENING_WAKE -> "LISTENING FOR HEY MOBI"
-                            com.mobiagent.ai.assistant.AssistantState.LISTENING_USER -> "LISTENING TO YOU"
-                            com.mobiagent.ai.assistant.AssistantState.THINKING -> "THINKING — planning your request"
-                            com.mobiagent.ai.assistant.AssistantState.SPEAKING -> "SPEAKING"
-                            com.mobiagent.ai.assistant.AssistantState.RECONNECTING -> "RECONNECTING"
-                            com.mobiagent.ai.assistant.AssistantState.PAUSED_BY_SYSTEM -> "PAUSED BY SYSTEM"
-                            com.mobiagent.ai.assistant.AssistantState.PERMISSION_REQUIRED -> "PERMISSION REQUIRED"
-                            com.mobiagent.ai.assistant.AssistantState.ERROR -> "ERROR"
-                            com.mobiagent.ai.assistant.AssistantState.STOPPING -> "STOPPING"
+                            com.mobiagent.ai.assistant.AssistantState.INITIALIZING -> "INITIALIZING WAKE WORD…"
+                            com.mobiagent.ai.assistant.AssistantState.LISTENING_FOR_WAKE_WORD -> "LISTENING FOR \"HEY MOBI\""
+                            com.mobiagent.ai.assistant.AssistantState.WAKE_WORD_DETECTED -> "WAKE WORD DETECTED"
+                            com.mobiagent.ai.assistant.AssistantState.CAPTURING_USER_SPEECH -> "CAPTURING YOUR SPEECH"
+                            com.mobiagent.ai.assistant.AssistantState.TRANSCRIBING -> "TRANSCRIBING…"
+                            com.mobiagent.ai.assistant.AssistantState.PROCESSING_AI_REQUEST -> "PROCESSING AI REQUEST…"
+                            com.mobiagent.ai.assistant.AssistantState.SPEAKING_RESPONSE -> "SPEAKING RESPONSE…"
+                            com.mobiagent.ai.assistant.AssistantState.RETURNING_TO_LISTENING -> "RETURNING TO WAKE LISTENING…"
+                            com.mobiagent.ai.assistant.AssistantState.PERMISSION_REQUIRED -> "PERMISSION REQUIRED — allow microphone, then tap Turn ON"
+                            com.mobiagent.ai.assistant.AssistantState.ERROR -> "ERROR — see message below"
+                            com.mobiagent.ai.assistant.AssistantState.STOPPING -> "STOPPING…"
                         }
                     )
+                }
+            }
+        }
+        launchSafely {
+            container.voiceEvents.collect { event ->
+                when (event) {
+                    is com.mobiagent.ai.session.VoiceUiEvent.UserSaid -> {
+                        _uiState.update {
+                            it.copy(
+                                messages = it.messages + ChatMessage(
+                                    id = nextMessageId++,
+                                    fromUser = true,
+                                    text = event.text
+                                ),
+                                draftCommand = ""
+                            )
+                        }
+                    }
+                    is com.mobiagent.ai.session.VoiceUiEvent.AssistantSaid -> {
+                        _uiState.update {
+                            it.copy(
+                                messages = it.messages + ChatMessage(
+                                    id = nextMessageId++,
+                                    fromUser = false,
+                                    text = event.text
+                                )
+                            )
+                        }
+                    }
+                    is com.mobiagent.ai.session.VoiceUiEvent.Notice -> {
+                        _uiState.update { it.copy(voiceNotice = event.text) }
+                    }
                 }
             }
         }
@@ -342,7 +380,11 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 return
             }
-            if (container.stateStore.get() != com.mobiagent.ai.assistant.AssistantState.OFF) return
+            val current = container.stateStore.get()
+            if (current != com.mobiagent.ai.assistant.AssistantState.OFF &&
+                current != com.mobiagent.ai.assistant.AssistantState.ERROR &&
+                current != com.mobiagent.ai.assistant.AssistantState.PERMISSION_REQUIRED
+            ) return
             val status = "STARTING — activating assistant"
             container.stateStore.set(com.mobiagent.ai.assistant.AssistantState.STARTING)
             val intent = android.content.Intent(getApplication(), com.mobiagent.ai.service.AssistantForegroundService::class.java)
@@ -614,10 +656,6 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     fun submitCommand() {
         val text = _uiState.value.draftCommand.trim()
         if (text.isEmpty() || _uiState.value.thinking) return
-        if (!_uiState.value.assistantOn) {
-            _uiState.update { it.copy(statusLine = "Turn Assistant ON to send a command.") }
-            return
-        }
         val key = try {
             container.secretStore.load(KEY_NAME)?.reveal()
         } catch (e: Exception) {

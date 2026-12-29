@@ -29,11 +29,14 @@ class SpeechRecognizerWakeWordEngine(
     private var recognizer: SpeechRecognizer? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var onWakeCallback: ((String) -> Unit)? = null
+    private var onErrorCallback: ((String) -> Unit)? = null
     private var restartJob: Runnable? = null
+    private var consecutiveErrors = 0
+    private var listeningNow = false
 
     override val isRunning: Boolean get() = running
 
-    override fun start(onWake: (String) -> Unit) {
+    override fun start(onWake: (String) -> Unit, onError: (String) -> Unit) {
         if (running) return
         if (ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
@@ -44,15 +47,20 @@ class SpeechRecognizerWakeWordEngine(
             throw IllegalStateException("Speech recognition is not available on this device")
         }
         running = true
+        consecutiveErrors = 0
+        listeningNow = false
         onWakeCallback = onWake
+        onErrorCallback = onError
         mainHandler.post { startListening() }
     }
 
     override fun stop() {
         running = false
+        listeningNow = false
         restartJob?.let { mainHandler.removeCallbacks(it) }
         restartJob = null
         onWakeCallback = null
+        onErrorCallback = null
         mainHandler.post {
             runCatching { recognizer?.stopListening() }
             runCatching { recognizer?.cancel() }
@@ -73,6 +81,7 @@ class SpeechRecognizerWakeWordEngine(
         if (!running) return
         mainHandler.post {
             if (!running) return@post
+            if (listeningNow) return@post
             try {
                 if (recognizer == null) {
                     recognizer = SpeechRecognizer.createSpeechRecognizer(context)
@@ -84,30 +93,54 @@ class SpeechRecognizerWakeWordEngine(
                     putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
                 }
                 recognizer?.setRecognitionListener(object : RecognitionListener {
-                    override fun onReadyForSpeech(params: Bundle?) {}
+                    override fun onReadyForSpeech(params: Bundle?) {
+                        listeningNow = true
+                        consecutiveErrors = 0
+                    }
                     override fun onBeginningOfSpeech() {}
                     override fun onRmsChanged(rmsdB: Float) {}
                     override fun onBufferReceived(buffer: ByteArray?) {}
                     override fun onEndOfSpeech() {}
 
                     override fun onError(error: Int) {
-                        if (running) {
-                            // Back off slightly on repeated errors to avoid a hot restart loop.
-                            val delay = when (error) {
-                                SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
-                                SpeechRecognizer.ERROR_CLIENT -> 1500L
-                                else -> 600L
+                        listeningNow = false
+                        if (!running) return
+                        consecutiveErrors++
+                        if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+                            val message = when (error) {
+                                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+                                    "Microphone permission is required for wake-word listening."
+                                SpeechRecognizer.ERROR_NETWORK,
+                                SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+                                    "Wake-word recognition needs network (or install the offline model in Settings)."
+                                else ->
+                                    "Wake-word recognition is failing ($error). Install the offline model in Settings."
                             }
-                            scheduleRestart(delay)
+                            running = false
+                            onErrorCallback?.invoke(message)
+                            return
                         }
+                        // Back off to avoid a hot restart loop on repeated errors.
+                        val delay = when (error) {
+                            SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
+                            SpeechRecognizer.ERROR_CLIENT -> 1500L
+                            SpeechRecognizer.ERROR_NO_MATCH,
+                            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 400L
+                            else -> 900L
+                        }
+                        scheduleRestart(delay)
                     }
 
                     override fun onResults(results: Bundle?) {
+                        listeningNow = false
+                        consecutiveErrors = 0
                         val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                             ?.firstOrNull().orEmpty()
                         if (WakeWordMatcher.matches(text, wakePhrase)) {
+                            running = false
                             runCatching { recognizer?.stopListening() }
                             onWakeCallback?.invoke(text)
+                            return
                         }
                         if (running) scheduleRestart(300)
                     }
@@ -116,6 +149,7 @@ class SpeechRecognizerWakeWordEngine(
                         val text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                             ?.firstOrNull().orEmpty()
                         if (WakeWordMatcher.matches(text, wakePhrase)) {
+                            running = false
                             runCatching { recognizer?.stopListening() }
                             onWakeCallback?.invoke(text)
                         }
@@ -125,8 +159,13 @@ class SpeechRecognizerWakeWordEngine(
                 })
                 recognizer?.startListening(intent)
             } catch (e: Exception) {
+                listeningNow = false
                 scheduleRestart(1000)
             }
         }
+    }
+
+    companion object {
+        private const val MAX_CONSECUTIVE_ERRORS = 5
     }
 }

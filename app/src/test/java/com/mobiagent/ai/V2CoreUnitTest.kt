@@ -265,7 +265,8 @@ class V2CoreUnitTest {
     fun wakeWordMatcherHandlesPunctuationAndInlineCommand() {
         assertTrue(WakeWordMatcher.matches("Hey, Mobi!"))
         assertTrue(WakeWordMatcher.matches("hey mobi open chrome"))
-        assertFalse(WakeWordMatcher.matches("hey mobile"))
+        assertTrue(WakeWordMatcher.matches("hey mobile")) // common recognizer spelling of "Mobi"
+        assertTrue(WakeWordMatcher.matches("Hi Mobi"))
         assertEquals("open chrome", WakeWordMatcher.commandAfterWake("Hey Mobi, open Chrome!"))
         assertNull(WakeWordMatcher.commandAfterWake("hello"))
     }

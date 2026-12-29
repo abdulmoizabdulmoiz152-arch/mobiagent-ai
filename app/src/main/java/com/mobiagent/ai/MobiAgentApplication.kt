@@ -26,6 +26,10 @@ import com.mobiagent.ai.research.ResearchRepository
 import com.mobiagent.ai.screen.ScreenUnderstandingManager
 import com.mobiagent.ai.security.SecretStore
 import com.mobiagent.ai.session.ConversationSessionManager
+import com.mobiagent.ai.session.VoiceUiEvent
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import com.mobiagent.ai.tasks.TaskQueueManager
 import com.mobiagent.ai.tools.CreateLocalNoteTool
 import com.mobiagent.ai.tools.CreateProjectFileTool
@@ -104,19 +108,69 @@ class AppContainer(app: Application) {
         register(GoogleAIStudioAdapter())
         register(AntigravityAdapter())
     }
+    private val _voiceEvents = MutableSharedFlow<VoiceUiEvent>(extraBufferCapacity = 64)
+    val voiceEvents: SharedFlow<VoiceUiEvent> = _voiceEvents.asSharedFlow()
+
+    fun notifyVoice(text: String) {
+        _voiceEvents.tryEmit(VoiceUiEvent.Notice(text))
+    }
+
+    /** Updated by HomeViewModel with the latest transient screen-understanding summary. */
+    @Volatile
+    var screenContextProvider: () -> String = { "" }
+
     val conversationManager = ConversationSessionManager(
         context = app,
         stateStore = stateStore,
-        secretStore = secretStore,
-        modelIdProvider = {
-            val configured = currentPrefs().modelId
-            // Live-capable model IDs are user-configurable; fall back to a documented Live model.
-            if (configured.contains("live", ignoreCase = true)) configured else DEFAULT_LIVE_MODEL_ID
-        },
+        voice = voice,
         localeProvider = { currentPrefs().responseLanguageTag },
-        voiceIdentityProvider = { currentPrefs().voiceIdentity },
-        memoryRepository = memoryRepository
+        ttsEnabledProvider = { currentPrefs().ttsEnabled },
+        onUserTranscript = { text -> _voiceEvents.tryEmit(VoiceUiEvent.UserSaid(text)) },
+        onAssistantReply = { text -> _voiceEvents.tryEmit(VoiceUiEvent.AssistantSaid(text)) },
+        onNotice = { text -> _voiceEvents.tryEmit(VoiceUiEvent.Notice(text)) },
+        executeCommand = { text, onReply -> executeVoiceCommand(text, onReply) }
     )
+
+    private suspend fun executeVoiceCommand(text: String, onReply: (String) -> Unit) {
+        val key = try {
+            secretStore.load("gemini_key")?.reveal()
+        } catch (e: Exception) {
+            onReply("Could not read the saved API key securely. Open Settings and save it again.")
+            return
+        }
+        if (key.isNullOrBlank()) {
+            onReply("No API key configured yet. Add your Gemini API key in Settings to start.")
+            return
+        }
+        val prefs = currentPrefs()
+        val locale = prefs.responseLanguageTag
+        val model = prefs.modelId
+        if (prefs.memoryEnabled) {
+            runCatching {
+                com.mobiagent.ai.memory.MemoryExtraction.extract(text)?.let { candidate ->
+                    memoryRepository.saveExtracted(candidate)
+                }
+            }
+        }
+        runCatching {
+            engine.executeCommand(
+                command = text,
+                provider = provider,
+                apiKey = key,
+                modelId = model,
+                localeTag = locale,
+                additionalContext = screenContextProvider(),
+                onReply = { reply ->
+                    val formatted = com.mobiagent.ai.voice.UrduVoiceIdentity
+                        .fromPreference(prefs.voiceIdentity)
+                        .transformIfNeeded(reply)
+                    onReply(formatted)
+                }
+            )
+        }.onFailure { error ->
+            onReply("Voice request failed: ${error.javaClass.simpleName}. Please try again or type your command.")
+        }
+    }
 
     init {
         appScope.launch { runCatching { memoryRepository.migrateLegacyIfNeeded() } }

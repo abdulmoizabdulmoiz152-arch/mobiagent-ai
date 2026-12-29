@@ -1,6 +1,8 @@
 package com.mobiagent.ai.ui
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -10,10 +12,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -73,20 +77,98 @@ fun HomeScreen(
             )
         }
 
-        // Central Assistant ON/OFF control (large, prominent)
+        // Approved central circular Assistant ON/OFF control
+        val busyState = ui.assistantState == com.mobiagent.ai.assistant.AssistantState.STARTING ||
+            ui.assistantState == com.mobiagent.ai.assistant.AssistantState.INITIALIZING ||
+            ui.assistantState == com.mobiagent.ai.assistant.AssistantState.RETURNING_TO_LISTENING ||
+            ui.assistantState == com.mobiagent.ai.assistant.AssistantState.STOPPING
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(
-                modifier = Modifier.padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Button(
+                        onClick = {
+                            val turningOn = !ui.assistantOn
+                            if (turningOn &&
+                                ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
+                                PackageManager.PERMISSION_GRANTED
+                            ) {
+                                assistantPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            } else {
+                                viewModel.toggleAssistant(turningOn)
+                            }
+                        },
+                        modifier = Modifier.size(200.dp),
+                        shape = CircleShape,
+                        contentPadding = PaddingValues(12.dp),
+                        colors = when {
+                            ui.assistantState == com.mobiagent.ai.assistant.AssistantState.ERROR ||
+                                ui.assistantState == com.mobiagent.ai.assistant.AssistantState.PERMISSION_REQUIRED ->
+                                ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.error,
+                                    contentColor = MaterialTheme.colorScheme.onError
+                                )
+                            ui.assistantOn -> ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                contentColor = MaterialTheme.colorScheme.onPrimary
+                            )
+                            else -> ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                                contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            if (busyState) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(40.dp),
+                                    strokeWidth = 4.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary
+                                )
+                                Spacer(Modifier.height(8.dp))
+                            }
+                            Text(
+                                when {
+                                    busyState -> if (ui.assistantOn) "STARTING" else "STOPPING"
+                                    ui.assistantState == com.mobiagent.ai.assistant.AssistantState.ERROR -> "ERROR"
+                                    ui.assistantState == com.mobiagent.ai.assistant.AssistantState.PERMISSION_REQUIRED -> "PERMISSION"
+                                    ui.assistantOn -> "ON"
+                                    else -> "OFF"
+                                },
+                                style = MaterialTheme.typography.headlineMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                if (ui.assistantOn) "Tap to stop" else "Tap to start",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                    }
+                }
                 Text(
-                    if (ui.assistantOn) "Assistant ON" else "Assistant OFF",
-                    style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = if (ui.assistantOn) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                    ui.statusLine,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = when {
+                        ui.assistantState == com.mobiagent.ai.assistant.AssistantState.ERROR ||
+                            ui.assistantState == com.mobiagent.ai.assistant.AssistantState.PERMISSION_REQUIRED ->
+                            MaterialTheme.colorScheme.error
+                        ui.assistantOn -> MaterialTheme.colorScheme.primary
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
                 )
-                Text(ui.statusLine, style = MaterialTheme.typography.bodySmall)
+                if (ui.assistantState == com.mobiagent.ai.assistant.AssistantState.LISTENING_FOR_WAKE_WORD) {
+                    Text(
+                        "Say \"Hey Mobi\" — then speak your question. No buttons needed.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 if (ui.thinking) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
@@ -94,35 +176,6 @@ fun HomeScreen(
                         Text("Planning and executing…", style = MaterialTheme.typography.bodySmall)
                     }
                 }
-                Button(
-                    onClick = {
-                        val turningOn = !ui.assistantOn
-                        if (turningOn &&
-                            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
-                            PackageManager.PERMISSION_GRANTED
-                        ) {
-                            assistantPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                        } else {
-                            viewModel.toggleAssistant(turningOn)
-                        }
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(64.dp),
-                    shape = RoundedCornerShape(16.dp)
-                ) {
-                    Text(
-                        if (ui.assistantOn) "Turn OFF" else "Turn ON",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-                Text(
-                    if (ui.assistantOn) "Listening for \"Hey Mobi\". Tap to stop."
-                    else "Assistant is inactive. Tap to start.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
             }
         }
 
@@ -233,7 +286,7 @@ fun HomeScreen(
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             Button(
                 onClick = viewModel::submitCommand,
-                enabled = ui.assistantOn && !ui.thinking && ui.draftCommand.isNotBlank()
+                enabled = !ui.thinking && ui.draftCommand.isNotBlank()
             ) { Text(if (ui.thinking) "Working…" else "Send") }
             if (ui.thinking || ui.isSpeaking || ui.isListening) {
                 TextButton(onClick = viewModel::stopTask) { Text("Stop") }

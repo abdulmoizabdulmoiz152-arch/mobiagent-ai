@@ -31,7 +31,7 @@ class VoskWakeWordEngine(
 
     override val isRunning: Boolean get() = running.get()
 
-    override fun start(onWake: (String) -> Unit) {
+    override fun start(onWake: (String) -> Unit, onError: (String) -> Unit) {
         if (running.get()) return
         if (ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
@@ -47,6 +47,7 @@ class VoskWakeWordEngine(
             var model: Model? = null
             var recognizer: Recognizer? = null
             var record: AudioRecord? = null
+            var failure: String? = null
             try {
                 model = Model(modelDir.absolutePath)
                 recognizer = Recognizer(model, sampleRate.toFloat())
@@ -56,7 +57,7 @@ class VoskWakeWordEngine(
                     AudioFormat.ENCODING_PCM_16BIT
                 )
                 if (minBuffer <= 0) {
-                    running.set(false)
+                    failure = "AudioRecord buffer unavailable"
                     return@Thread
                 }
                 record = AudioRecord(
@@ -67,11 +68,12 @@ class VoskWakeWordEngine(
                     minBuffer * 2
                 )
                 if (record.state != AudioRecord.STATE_INITIALIZED) {
-                    running.set(false)
+                    failure = "AudioRecord not initialized"
                     return@Thread
                 }
                 recorder = record
                 record.startRecording()
+                android.util.Log.i("MobiVoice", "Vosk model loaded; wake microphone active")
                 val buffer = ByteArray(maxOf(4096, minBuffer))
                 while (running.get()) {
                     val read = record.read(buffer, 0, buffer.size)
@@ -89,8 +91,13 @@ class VoskWakeWordEngine(
                     }
                 }
             } catch (e: Exception) {
-                running.set(false)
+                android.util.Log.e("MobiVoice", "Vosk wake engine error: ${e.javaClass.simpleName}: ${e.message}", e)
+                failure = "Wake-word model could not be loaded (${e.javaClass.simpleName}). Re-download it in Settings."
             } finally {
+                val wasRunning = running.getAndSet(false)
+                if (wasRunning && failure != null) {
+                    runCatching { onError(failure) }
+                }
                 runCatching { record?.stop() }
                 runCatching { record?.release() }
                 recorder = null
