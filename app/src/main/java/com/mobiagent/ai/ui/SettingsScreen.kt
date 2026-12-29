@@ -203,7 +203,7 @@ fun SettingsScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
-                    "Expected size: ${WakeWordModelProvisioner.SPEC.sizeBytes / (1024 * 1024)} MB · SHA-256 ${WakeWordModelProvisioner.SPEC.expectedSha256.take(16)}… · MD5 ${WakeWordModelProvisioner.SPEC.expectedMd5}",
+                    "Expected size: ${WakeWordModelProvisioner.SPEC.sizeBytes / (1024 * 1024)} MB · SHA-256 ${WakeWordModelProvisioner.SPEC.expectedSha256} · MD5 ${WakeWordModelProvisioner.SPEC.expectedMd5}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

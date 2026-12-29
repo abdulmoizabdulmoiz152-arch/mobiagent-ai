@@ -83,20 +83,20 @@ fun HomeScreen(
             )
         }
 
-        // Assistant ON/OFF + status
+        // Central Assistant ON/OFF control (large, prominent)
         Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            if (ui.assistantOn) "Assistant ON" else "Assistant OFF",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(ui.statusLine, style = MaterialTheme.typography.bodySmall)
-                    }
-                    Switch(checked = ui.assistantOn, onCheckedChange = viewModel::toggleAssistant)
-                }
+            Column(
+                modifier = Modifier.padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    if (ui.assistantOn) "Assistant ON" else "Assistant OFF",
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = if (ui.assistantOn) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(ui.statusLine, style = MaterialTheme.typography.bodySmall)
                 if (ui.thinking) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
@@ -104,6 +104,25 @@ fun HomeScreen(
                         Text("Planning and executing…", style = MaterialTheme.typography.bodySmall)
                     }
                 }
+                Button(
+                    onClick = { viewModel.toggleAssistant(!ui.assistantOn) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(64.dp),
+                    shape = RoundedCornerShape(16.dp)
+                ) {
+                    Text(
+                        if (ui.assistantOn) "Turn OFF" else "Turn ON",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Text(
+                    if (ui.assistantOn) "Listening for \"Hey Mobi\". Tap to stop."
+                    else "Assistant is inactive. Tap to start.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
 

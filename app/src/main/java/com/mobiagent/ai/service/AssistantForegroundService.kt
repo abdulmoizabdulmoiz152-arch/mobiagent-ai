@@ -36,8 +36,14 @@ class AssistantForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        container = (application as MobiAgentApplication).container
-        createChannel()
+        try {
+            container = (application as MobiAgentApplication).container
+            createChannel()
+        } catch (e: Throwable) {
+            android.util.Log.e("AssistantFGS", "onCreate failed: ${e.javaClass.simpleName}: ${e.message}", e)
+            // Cannot recover; stop self to avoid a stuck service.
+            try { stopSelf() } catch (_: Throwable) { }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
