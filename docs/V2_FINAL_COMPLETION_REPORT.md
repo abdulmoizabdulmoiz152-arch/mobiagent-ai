@@ -2,7 +2,7 @@
 
 Date: 2026-12-29
 Branch: `feature/v2-always-on-screen-agent`
-Voice repair commit: pending push (see GitHub run URL in section 16)
+Voice repair commit: `4c1c718c722ae4a6b7fc0b28929828a90d1d907e`
 
 ## 1. Original PRD audit
 Read `MOBIAGENT_AI_MASTER_PACKAGE/docs/01_PRODUCT_PRD.md` completely. All 19 sections reviewed. UI spec `07_UI_UX_SPECIFICATION.md` consulted. Note: the PRD MVP originally specified push-to-talk and no always-on listener; the owner's later directives (always-on hands-free "Hey Mobi", central ON/OFF) supersede that MVP scope.
@@ -63,15 +63,15 @@ NOT DEVICE VERIFIED. No Nokia 3.4 / Android 12 device available. Device test gui
 - Package: `com.mobiagent.ai`
 - Version: `2.0.0` (versionCode 2)
 - minSdk 31, targetSdk/compileSdk 34
-- GitHub Actions run: https://github.com/abdulmoizabdulmoiz152-arch/mobiagent-ai/actions/runs/52512630422 (completed, success)
+- GitHub Actions run (voice repair): https://github.com/abdulmoizabdulmoiz152-arch/mobiagent-ai/actions/runs/52522323252 (completed, success)
 - Artifact: `MobiAgent_AI_V2_COMPLETE_FINAL_APK`
 - APK file: `MobiAgent_AI_V2_FINAL.apk`
-- APK size: 69,444,708 bytes
-- APK SHA-256: `3c463d42ee0b46fd6b5d3105a7c337fd7309e9898513ae435c66e6a9e7d76bd7`
+- APK size: 69,477,476 bytes
+- APK SHA-256: `b9b159cdf24fceef77d366c31b98224fa57a9ba3d702d8d2deccb88b534ee0d4`
 - ZIP integrity verified; package/version verified in CI via aapt badging.
 
 ## 16. APK artifact link
-https://github.com/abdulmoizabdulmoiz152-arch/mobiagent-ai/actions/runs/52512630422
+https://github.com/abdulmoizabdulmoiz152-arch/mobiagent-ai/actions/runs/52522323252
 (artifact name `MobiAgent_AI_V2_COMPLETE_FINAL_APK`).
 
 Install: download the artifact ZIP, extract `MobiAgent_AI_V2_FINAL.apk`, enable "Install unknown apps", open the APK. Or via adb: `adb install -r MobiAgent_AI_V2_FINAL.apk`.
@@ -106,7 +106,7 @@ Owner device test showed typed Gemini chat worked but voice produced no transcri
 - Note: offline Vosk model is English-only; spoken Urdu/English conversation uses Android SpeechRecognizer with selected locale (ur-PK/en-US) and TTS fallback; if device lacks Urdu STT/TTS, a clear notice is shown. Vosk wake word is English-only.
 
 ### Tests
-- 120 unit tests pass (6 new voice pipeline tests: wake aliases, state machine happy/invalid transitions, state store, STT errors).
+- 120 unit tests pass (6 new voice pipeline tests; counted after local gradle run, CI run green): wake aliases, state machine happy/invalid transitions, state store, STT errors).
 - Physical microphone/wake/TTS still NOT DEVICE VERIFIED until owner tests the new APK.
 
 ### Simple owner spoken test (no tools needed)
