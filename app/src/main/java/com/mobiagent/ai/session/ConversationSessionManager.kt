@@ -81,7 +81,12 @@ class ConversationSessionManager(
         log("session started (wake-gated)")
     }
 
-    fun onWake(phrase: String) {
+    @Volatile
+    private var lastTranscriptSent: String = ""
+    @Volatile
+    private var lastTranscriptAtMs: Long = 0L
+
+    fun onWake(phrase: String, inlineCommand: String? = null) {
         if (!active.get()) return
         if (!busy.compareAndSet(false, true)) {
             log("wake ignored: turn already in progress")
@@ -89,8 +94,14 @@ class ConversationSessionManager(
         }
         retriedCapture = false
         val generation = turnGeneration.incrementAndGet()
-        log("wake word detected (alias matched, len=${phrase.length})")
+        log("wake word detected (alias matched, len=${phrase.length}, inline=${!inlineCommand.isNullOrBlank()})")
         setState(AssistantState.WAKE_WORD_DETECTED)
+        val trimmedInline = inlineCommand?.trim()?.takeIf { it.isNotEmpty() }
+        if (trimmedInline != null) {
+            log("using inline command captured with wake phrase (len=${trimmedInline.length})")
+            handleFinalText(trimmedInline, generation)
+            return
+        }
         // Small delay lets the wake engine release the Android audio HAL before STT opens the mic.
         mainHandler.postDelayed({ startCapture(generation) }, WAKE_TO_CAPTURE_DELAY_MS)
     }
@@ -170,6 +181,19 @@ class ConversationSessionManager(
                         }, CAPTURE_RETRY_DELAY_MS)
                         return
                     }
+                    if (error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
+                        error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE
+                    ) {
+                        // Surface honestly and do not spin-loop into wake listening on an unsupported locale.
+                        val lang = localeProvider().ifBlank { "en-US" }
+                        setState(AssistantState.ERROR)
+                        onNotice(
+                            "Speech recognition language \"$lang\" is not available on this device. " +
+                                "Switch language in Settings or type your command."
+                        )
+                        finishTurn(generation, resumeWake = false)
+                        return
+                    }
                     onNotice(message)
                     finishTurn(generation)
                 }
@@ -205,8 +229,11 @@ class ConversationSessionManager(
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, language)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, language)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
             }
             setState(AssistantState.CAPTURING_USER_SPEECH)
             rec.startListening(intent)
@@ -244,15 +271,32 @@ class ConversationSessionManager(
     }
 
     private fun handleFinalText(text: String, generation: Long) {
-        onUserTranscript(text)
+        val cleaned = text.trim()
+        if (cleaned.isEmpty()) {
+            finishTurn(generation)
+            return
+        }
+        val nowMs = System.currentTimeMillis()
+        if (cleaned.equals(lastTranscriptSent, ignoreCase = true) && nowMs - lastTranscriptAtMs < DUPLICATE_TRANSCRIPT_WINDOW_MS) {
+            log("duplicate transcript suppressed (len=${cleaned.length})")
+            finishTurn(generation)
+            return
+        }
+        lastTranscriptSent = cleaned
+        lastTranscriptAtMs = nowMs
+        if (stateStore.get() != AssistantState.TRANSCRIBING) {
+            setState(AssistantState.TRANSCRIBING)
+        }
+        onUserTranscript(cleaned)
         turnJob?.cancel()
+        var spokeReply = false
         turnJob = scope.launch {
             try {
                 if (!isTurnCurrent(generation)) return@launch
                 setState(AssistantState.PROCESSING_AI_REQUEST)
                 var reply: String? = null
                 val completed = withTimeoutOrNull(COMMAND_TIMEOUT_MS) {
-                    executeCommand(text) { response -> reply = response }
+                    executeCommand(cleaned) { response -> reply = response }
                     true
                 }
                 if (!isTurnCurrent(generation)) return@launch
@@ -268,6 +312,7 @@ class ConversationSessionManager(
                     onAssistantReply(finalReply)
                     setState(AssistantState.SPEAKING_RESPONSE)
                     if (ttsEnabledProvider()) {
+                        spokeReply = true
                         speakAndWait(finalReply, generation)
                     }
                 }
@@ -279,7 +324,7 @@ class ConversationSessionManager(
                     onNotice("Voice request failed — please try again or type your command.")
                 }
             } finally {
-                finishTurn(generation)
+                finishTurn(generation, delayBeforeWakeMs = if (spokeReply) POST_TTS_RESUME_DELAY_MS else 0L)
             }
         }
     }
@@ -317,7 +362,11 @@ class ConversationSessionManager(
      * on the main thread after destroying the recognizer so wake capture never starts while the
      * old speech recognizer still owns the microphone.
      */
-    private fun finishTurn(generation: Long) {
+    private fun finishTurn(
+        generation: Long,
+        resumeWake: Boolean = true,
+        delayBeforeWakeMs: Long = 0L
+    ) {
         if (turnGeneration.get() != generation) return
         cancelTimeout()
         turnJob = null
@@ -327,15 +376,30 @@ class ConversationSessionManager(
             if (turnGeneration.get() != generation || !active.get()) return@post
             destroyRecognizer()
             val current = stateStore.get()
-            if (current != AssistantState.PERMISSION_REQUIRED &&
-                current != AssistantState.ERROR &&
-                current != AssistantState.RETURNING_TO_LISTENING &&
-                current != AssistantState.OFF
-            ) {
+            val blockedState = current == AssistantState.PERMISSION_REQUIRED ||
+                current == AssistantState.ERROR ||
+                current == AssistantState.OFF
+            if (!resumeWake || blockedState) {
+                log("turn ended without resuming wake (state=$current, resumeWake=$resumeWake)")
+                return@post
+            }
+            if (current != AssistantState.RETURNING_TO_LISTENING) {
                 setState(AssistantState.RETURNING_TO_LISTENING)
             }
-            if (current == AssistantState.PERMISSION_REQUIRED) return@post
-            onReturnToWake?.invoke()
+            val resumeAction = {
+                if (turnGeneration.get() == generation && active.get() && !busy.get() &&
+                    stateStore.get() != AssistantState.OFF &&
+                    stateStore.get() != AssistantState.ERROR &&
+                    stateStore.get() != AssistantState.PERMISSION_REQUIRED
+                ) {
+                    onReturnToWake?.invoke()
+                }
+            }
+            if (delayBeforeWakeMs > 0L) {
+                mainHandler.postDelayed(resumeAction, delayBeforeWakeMs)
+            } else {
+                resumeAction()
+            }
         }
     }
 
@@ -400,6 +464,8 @@ class ConversationSessionManager(
         const val CAPTURE_TIMEOUT_MS = 15_000L
         const val CAPTURE_RETRY_DELAY_MS = 900L
         const val WAKE_TO_CAPTURE_DELAY_MS = 350L
+        const val POST_TTS_RESUME_DELAY_MS = 450L
+        const val DUPLICATE_TRANSCRIPT_WINDOW_MS = 2_500L
         const val COMMAND_TIMEOUT_MS = 180_000L
         const val TTS_TIMEOUT_MS = 45_000L
 
@@ -416,6 +482,9 @@ class ConversationSessionManager(
                 "Speech recognizer is busy — try again in a moment."
             SpeechRecognizer.ERROR_AUDIO ->
                 "Audio recording error — try again."
+            SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+            SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ->
+                "Selected speech language is not available on this device — switch language in Settings or type your command."
             else ->
                 "Speech recognition failed ($error) — you can type your command."
         }

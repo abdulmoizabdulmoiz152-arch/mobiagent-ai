@@ -2,6 +2,10 @@ package com.mobiagent.ai.voice
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -45,6 +49,38 @@ class VoiceController(private val context: Context) {
     private var pendingSpeech: Triple<String, String, (() -> Unit)?>? = null
     private var utteranceDone: (() -> Unit)? = null
     private val utteranceTracker = UtteranceTracker()
+    private val audioManager: AudioManager? =
+        runCatching { context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }.getOrNull()
+    private var ttsFocusRequest: AudioFocusRequest? = null
+
+    private fun requestTtsAudioFocus() {
+        val am = audioManager ?: return
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val req = ttsFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .setAcceptsDelayedFocusGain(false)
+                    .build()
+                    .also { ttsFocusRequest = it }
+                am.requestAudioFocus(req)
+            }
+        }
+    }
+
+    private fun abandonTtsAudioFocus() {
+        val am = audioManager ?: return
+        val req = ttsFocusRequest ?: return
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                am.abandonAudioFocusRequest(req)
+            }
+        }
+    }
 
     init {
         tts = try {
@@ -84,6 +120,7 @@ class VoiceController(private val context: Context) {
                         onMain {
                             // Ignore callbacks from an older/flushed utterance.
                             if (!utteranceTracker.complete(id)) return@onMain
+                            abandonTtsAudioFocus()
                             _speaking.value = false
                             val done = utteranceDone
                             utteranceDone = null
@@ -95,6 +132,7 @@ class VoiceController(private val context: Context) {
                     override fun onError(id: String?) {
                         onMain {
                             if (!utteranceTracker.complete(id)) return@onMain
+                            abandonTtsAudioFocus()
                             _speaking.value = false
                             _voiceNotice.value = "Voice playback failed; response is shown as text."
                             val done = utteranceDone
@@ -106,6 +144,7 @@ class VoiceController(private val context: Context) {
                     override fun onError(id: String?, errorCode: Int) {
                         onMain {
                             if (!utteranceTracker.complete(id)) return@onMain
+                            abandonTtsAudioFocus()
                             _speaking.value = false
                             _voiceNotice.value = "Voice playback failed ($errorCode); response is shown as text."
                             val done = utteranceDone
@@ -271,6 +310,7 @@ class VoiceController(private val context: Context) {
         }
         utteranceDone = onDone
         val utteranceId = utteranceTracker.start()
+        requestTtsAudioFocus()
         _speaking.value = true
         val params = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f) }
         val result = try {
@@ -280,6 +320,7 @@ class VoiceController(private val context: Context) {
         }
         if (result != TextToSpeech.SUCCESS) {
             utteranceTracker.clear()
+            abandonTtsAudioFocus()
             _speaking.value = false
             _voiceNotice.value = "Voice output could not start — response is shown as text."
             val done = utteranceDone
@@ -305,6 +346,7 @@ class VoiceController(private val context: Context) {
         onMain {
             runCatching { tts?.stop() }
             utteranceTracker.clear()
+            abandonTtsAudioFocus()
             _speaking.value = false
             val pendingDone = pendingSpeech?.third
             pendingSpeech = null
@@ -325,7 +367,10 @@ class VoiceController(private val context: Context) {
             SpeechRecognizer.ERROR_NO_MATCH -> "No speech recognized — try again or type your command."
             SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Speech recognizer is busy — try again."
             SpeechRecognizer.ERROR_SERVER -> "Speech recognition server error — try again or type your command."
-            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected — tap Push to talk and try again."
+            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected — say \"Hey Mobi\" or type your command."
+            SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+            SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ->
+                "The selected speech language is not available on this device — switch language in Settings or type your command."
             else -> "Speech recognition error ($error). You can type your command instead."
         }
 

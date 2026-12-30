@@ -1,5 +1,6 @@
 package com.mobiagent.ai.accessibility
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
@@ -29,12 +30,41 @@ object AccessibilitySafety {
         return restrictedKeywords.any { p.contains(it) }
     }
 
-    fun gate(packageName: String?, allowlist: Set<String>, serviceEnabled: Boolean): String? = when {
-        !serviceEnabled -> "Accessibility service is not enabled. Enable it in Android Settings."
+    fun gate(packageName: String?, allowlist: Set<String>, serviceEnabled: Boolean): String? =
+        gate(packageName, allowlist, settingsEnabled = serviceEnabled, serviceConnected = serviceEnabled)
+
+    fun gate(
+        packageName: String?,
+        allowlist: Set<String>,
+        settingsEnabled: Boolean,
+        serviceConnected: Boolean
+    ): String? = when {
+        !settingsEnabled && !serviceConnected ->
+            "Accessibility service is not enabled in Android Settings. Enable MobiAgent in Settings > Accessibility."
+        settingsEnabled && !serviceConnected ->
+            "Accessibility service is enabled in Settings, but not connected yet. Wait a moment or toggle it off and on in Android Settings."
         packageName.isNullOrBlank() -> "No active app window is available."
         isRestrictedPackage(packageName) -> "Automation is blocked in banking/payment/credential apps. Please complete this step manually."
-        !allowlist.contains(packageName) -> "The active app ($packageName) is not in the MobiAgent allowlist. Add it in Settings first."
+        !allowlist.contains(packageName) -> "The active app ($packageName) is not in the MobiAgent allowlist. Add it in the Apps tab first."
         else -> null
+    }
+
+    /** Exact colon-separated ComponentName parser so partial names never cause false positives. */
+    fun isServiceEnabledInSettingString(
+        enabledServices: String?,
+        packageName: String,
+        serviceClassName: String
+    ): Boolean {
+        if (enabledServices.isNullOrBlank()) return false
+        val fullTarget = "$packageName/$serviceClassName"
+        val shortTarget = if (serviceClassName.startsWith("$packageName.")) {
+            "$packageName/${serviceClassName.removePrefix(packageName)}"
+        } else fullTarget
+        return enabledServices.split(':').any { entry ->
+            val trimmed = entry.trim()
+            trimmed.equals(fullTarget, ignoreCase = true) ||
+                trimmed.equals(shortTarget, ignoreCase = true)
+        }
     }
 }
 
@@ -65,6 +95,12 @@ class AccessibilityController(
     private val _isEnabled = MutableStateFlow(false)
     val isEnabled: StateFlow<Boolean> = _isEnabled
 
+    private val _isEnabledInSettings = MutableStateFlow(false)
+    val isEnabledInSettings: StateFlow<Boolean> = _isEnabledInSettings
+
+    private val _isConnected = MutableStateFlow(false)
+    val isConnected: StateFlow<Boolean> = _isConnected
+
     private var lastEvent: AccessibilityEvent? = null
     private val eventHandlers = ConcurrentHashMap<String, (AccessibilityEvent) -> Unit>()
 
@@ -73,19 +109,31 @@ class AccessibilityController(
     }
 
     fun checkServiceEnabled(): Boolean {
-        val enabled = isAccessibilityServiceEnabled() || MobiAccessibilityService.instance != null
+        val inSettings = isAccessibilityServiceEnabled()
+        val connected = MobiAccessibilityService.instance != null
+        _isEnabledInSettings.value = inSettings
+        _isConnected.value = connected
+        val enabled = inSettings || connected
         _isEnabled.value = enabled
         return enabled
     }
 
     private fun isAccessibilityServiceEnabled(): Boolean {
-        val services = Settings.Secure.getString(
-            context.contentResolver,
-            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-        )
-        return services != null && (services.contains("${context.packageName}/.accessibility.MobiAccessibilityService") ||
-            services.contains("${context.packageName}/${context.packageName}.accessibility.MobiAccessibilityService") ||
-            services.contains("MobiAccessibilityService"))
+        val services = runCatching {
+            Settings.Secure.getString(
+                context.contentResolver,
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+            )
+        }.getOrNull()
+        val serviceClass = "${context.packageName}.accessibility.MobiAccessibilityService"
+        if (AccessibilitySafety.isServiceEnabledInSettingString(services, context.packageName, serviceClass)) {
+            return true
+        }
+        // Fallback via ComponentName normalization in case OEM formatted the string differently.
+        val target = ComponentName(context.packageName, serviceClass)
+        return services?.split(':')?.any { raw ->
+            runCatching { ComponentName.unflattenFromString(raw.trim()) == target }.getOrDefault(false)
+        } == true
     }
 
     fun openAccessibilitySettings() {
@@ -109,8 +157,15 @@ class AccessibilityController(
 
     fun isServiceConnected(): Boolean = MobiAccessibilityService.instance != null
 
-    suspend fun checkGate(packageName: String?): String? =
-        AccessibilitySafety.gate(packageName, allowlist(), checkServiceEnabled())
+    suspend fun checkGate(packageName: String?): String? {
+        checkServiceEnabled()
+        return AccessibilitySafety.gate(
+            packageName = packageName,
+            allowlist = allowlist(),
+            settingsEnabled = _isEnabledInSettings.value,
+            serviceConnected = _isConnected.value
+        )
+    }
 
     /**
      * Waits for the accessibility service to report one of [packages] as the active window.
@@ -139,15 +194,22 @@ class AccessibilityController(
      */
     private suspend fun awaitRootWithGate(
         allow: Set<String>,
-        serviceEnabled: Boolean,
+        settingsEnabled: Boolean,
+        serviceConnected: Boolean,
         timeoutMs: Long = NODE_WAIT_MS
     ): Pair<AccessibilityNodeInfo?, String?> {
+        if (!settingsEnabled && !serviceConnected) {
+            return null to AccessibilitySafety.gate(null, allow, settingsEnabled, serviceConnected)
+        }
+        if (settingsEnabled && !serviceConnected) {
+            return null to AccessibilitySafety.gate(null, allow, settingsEnabled, serviceConnected)
+        }
         val deadline = SystemClock.uptimeMillis() + timeoutMs
         while (true) {
             val root = activeRoot()
             if (root != null) {
                 val pkg = root.packageName?.toString()
-                val gate = AccessibilitySafety.gate(pkg, allow, serviceEnabled)
+                val gate = AccessibilitySafety.gate(pkg, allow, settingsEnabled, serviceConnected)
                 if (gate != null) return null to gate
                 return root to null
             }
@@ -161,8 +223,13 @@ class AccessibilityController(
     /** Read the currently visible accessibility tree without storing it. */
     suspend fun snapshot(): Pair<AccessibilitySnapshot?, String?> {
         val allow = allowlist()
-        val serviceEnabled = checkServiceEnabled()
-        val (root, rootError) = awaitRootWithGate(allow, serviceEnabled, timeoutMs = 1_200L)
+        checkServiceEnabled()
+        val (root, rootError) = awaitRootWithGate(
+            allow = allow,
+            settingsEnabled = _isEnabledInSettings.value,
+            serviceConnected = _isConnected.value,
+            timeoutMs = 1_200L
+        )
         if (root == null) return null to (rootError ?: "No active window is available.")
         val pkg = root.packageName?.toString()
         val sb = StringBuilder()
@@ -232,14 +299,19 @@ class AccessibilityController(
     /** Find a visible node by text/content description or view id and click it, polling briefly for async UI. */
     suspend fun tap(target: String, byViewId: Boolean = false): AccessibilityActionResult {
         val allow = allowlist()
-        val serviceEnabled = checkServiceEnabled()
+        checkServiceEnabled()
+        val settingsOn = _isEnabledInSettings.value
+        val connected = _isConnected.value
+        if (!connected) {
+            return AccessibilityActionResult(false, AccessibilitySafety.gate(null, allow, settingsOn, false).orEmpty())
+        }
         val deadline = SystemClock.uptimeMillis() + NODE_WAIT_MS
         var lastError = "No active window is available."
         while (true) {
             val root = activeRoot()
             if (root != null) {
                 val pkg = root.packageName?.toString()
-                AccessibilitySafety.gate(pkg, allow, serviceEnabled)?.let {
+                AccessibilitySafety.gate(pkg, allow, settingsOn, connected)?.let {
                     return AccessibilityActionResult(false, it)
                 }
                 val matches = findNodes(root, target, byViewId)
@@ -273,14 +345,19 @@ class AccessibilityController(
     /** Type text into an editable node, optionally selected by hint/label, polling briefly for async UI. */
     suspend fun typeText(target: String?, text: String): AccessibilityActionResult {
         val allow = allowlist()
-        val serviceEnabled = checkServiceEnabled()
+        checkServiceEnabled()
+        val settingsOn = _isEnabledInSettings.value
+        val connected = _isConnected.value
+        if (!connected) {
+            return AccessibilityActionResult(false, AccessibilitySafety.gate(null, allow, settingsOn, false).orEmpty())
+        }
         val deadline = SystemClock.uptimeMillis() + NODE_WAIT_MS
         var lastError = "No active window is available."
         while (true) {
             val root = activeRoot()
             if (root != null) {
                 val pkg = root.packageName?.toString()
-                AccessibilitySafety.gate(pkg, allow, serviceEnabled)?.let {
+                AccessibilitySafety.gate(pkg, allow, settingsOn, connected)?.let {
                     return AccessibilityActionResult(false, it)
                 }
                 val node: AccessibilityNodeInfo? = if (target.isNullOrBlank()) {
@@ -325,8 +402,12 @@ class AccessibilityController(
 
     suspend fun scroll(backward: Boolean): AccessibilityActionResult {
         val allow = allowlist()
-        val serviceEnabled = checkServiceEnabled()
-        val (root, rootError) = awaitRootWithGate(allow, serviceEnabled)
+        checkServiceEnabled()
+        val (root, rootError) = awaitRootWithGate(
+            allow = allow,
+            settingsEnabled = _isEnabledInSettings.value,
+            serviceConnected = _isConnected.value
+        )
         if (root == null) return AccessibilityActionResult(false, rootError ?: "No active window is available.")
         val pkg = root.packageName?.toString()
         val scrollable = findScrollable(root) ?: root
@@ -342,8 +423,12 @@ class AccessibilityController(
     /** Navigates back one screen using the system Accessibility global back action. */
     suspend fun pressBack(): AccessibilityActionResult {
         val allow = allowlist()
-        val serviceEnabled = checkServiceEnabled()
-        val (root, rootError) = awaitRootWithGate(allow, serviceEnabled)
+        checkServiceEnabled()
+        val (root, rootError) = awaitRootWithGate(
+            allow = allow,
+            settingsEnabled = _isEnabledInSettings.value,
+            serviceConnected = _isConnected.value
+        )
         if (root == null) return AccessibilityActionResult(false, rootError ?: "No active window is available.")
         val pkg = root.packageName?.toString()
         val service = MobiAccessibilityService.instance
@@ -413,6 +498,6 @@ class AccessibilityController(
 
     companion object {
         const val NODE_WAIT_MS = 2_500L
-        const val FOREGROUND_WAIT_MS = 4_000L
+        const val FOREGROUND_WAIT_MS = 6_000L
     }
 }

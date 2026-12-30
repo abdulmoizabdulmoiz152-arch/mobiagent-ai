@@ -1,11 +1,14 @@
 package com.mobiagent.ai.ui
 
 import android.Manifest
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings as AndroidSettings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -17,7 +20,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -25,6 +27,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -38,6 +41,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.mobiagent.ai.accessibility.AccessibilitySafety
+import com.mobiagent.ai.accessibility.MobiAccessibilityService
 import com.mobiagent.ai.apps.AppCatalog
 import com.mobiagent.ai.data.PreferencesStore
 import kotlinx.coroutines.Dispatchers
@@ -61,7 +69,6 @@ fun OnboardingScreen(
     var step by remember { mutableStateOf(0) }
     val steps = listOf("Welcome", "App Allowlist", "Permissions", "AI Provider", "Voice & Language", "Privacy", "Summary")
 
-    val allApps = remember { appCatalog.listLaunchable() }
     var selectedPackages by remember { mutableStateOf(emptySet<String>()) }
 
     var keyInput by remember { mutableStateOf("") }
@@ -78,21 +85,38 @@ fun OnboardingScreen(
 
     var micGranted by remember { mutableStateOf(false) }
     var notificationsGranted by remember { mutableStateOf(false) }
-    var accessibilityEnabled by remember { mutableStateOf(false) }
+    var accessibilityEnabledInSettings by remember { mutableStateOf(false) }
+    var accessibilityConnected by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
     var saveError by remember { mutableStateOf<String?>(null) }
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     fun refreshPermissionStatuses() {
         micGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         notificationsGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         } else true
-        accessibilityEnabled = runCatching {
+        accessibilityEnabledInSettings = runCatching {
             val services = AndroidSettings.Secure.getString(context.contentResolver, AndroidSettings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
-            services?.contains("MobiAccessibilityService") == true
+            val serviceClass = "${context.packageName}.accessibility.MobiAccessibilityService"
+            AccessibilitySafety.isServiceEnabledInSettingString(services, context.packageName, serviceClass) ||
+                services?.split(':')?.any { raw ->
+                    runCatching { ComponentName.unflattenFromString(raw.trim()) == ComponentName(context.packageName, serviceClass) }.getOrDefault(false)
+                } == true
         }.getOrDefault(false)
+        accessibilityConnected = MobiAccessibilityService.instance != null
     }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { refreshPermissionStatuses() }
     LaunchedEffect(step) { refreshPermissionStatuses() }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) refreshPermissionStatuses()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     Column(
         modifier = Modifier
@@ -123,37 +147,22 @@ fun OnboardingScreen(
             }
 
             1 -> {
-                Text("Choose which apps MobiAgent may act within (allowlist).", style = MaterialTheme.typography.bodyMedium)
+                Text("Choose which apps MobiAgent may open or act within (allowlist).", style = MaterialTheme.typography.bodyMedium)
                 Text(
-                    "Only launchable apps visible under Android package-visibility rules are shown. " +
-                        "Accessibility and launch tools refuse apps outside this allowlist.",
+                    "All user-launchable installed apps are listed below (no 40-app limit). " +
+                        "Selecting an app does not grant Accessibility permission — that is configured in the next step.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(Modifier.height(8.dp))
-                if (allApps.isEmpty()) {
-                    Text("No launchable apps detected.", style = MaterialTheme.typography.bodySmall)
-                } else {
-                    allApps.take(40).forEach { app ->
-                        val isSelected = app.packageName in selectedPackages
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Checkbox(
-                                checked = isSelected,
-                                onCheckedChange = { checked ->
-                                    selectedPackages = if (checked) selectedPackages + app.packageName else selectedPackages - app.packageName
-                                }
-                            )
-                            Column {
-                                Text(app.packageName, style = MaterialTheme.typography.bodyMedium)
-                                Text(app.label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                            Spacer(Modifier.weight(1f))
-                        }
-                    }
-                }
+                AppSelector(
+                    appCatalog = appCatalog,
+                    selectedPackages = selectedPackages,
+                    onSelectionChange = { selectedPackages = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    listModifier = Modifier.fillMaxWidth().height(380.dp),
+                    showLaunchButton = false
+                )
             }
 
             2 -> {
@@ -161,13 +170,28 @@ fun OnboardingScreen(
                 Spacer(Modifier.height(8.dp))
                 Text("Microphone: ${if (micGranted) "GRANTED" else "not granted"} — requested only when you use voice input.")
                 Text("Notifications: ${if (notificationsGranted) "GRANTED" else "not granted"} — task results and foreground status.")
-                Text("Accessibility service: ${if (accessibilityEnabled) "ENABLED" else "disabled"} — a system-wide Android toggle you enable in Settings; MobiAgent's app-local allowlist restricts which apps it acts within.")
+                Text(
+                    "Accessibility service: Settings=${if (accessibilityEnabledInSettings) "ENABLED" else "disabled"} · " +
+                        "Connected=${if (accessibilityConnected) "YES" else "NO"} — required only for on-screen actions and foreground verification."
+                )
                 Text(
                     "Screen capture consent is shown by Android only when you start Screen Share. No contacts, location, or storage permissions are requested.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(Modifier.height(12.dp))
+                if (!micGranted || !notificationsGranted) {
+                    Button(onClick = {
+                        val toRequest = buildList {
+                            if (!micGranted) add(Manifest.permission.RECORD_AUDIO)
+                            if (!notificationsGranted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                add(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                        }.toTypedArray()
+                        if (toRequest.isNotEmpty()) permissionLauncher.launch(toRequest)
+                    }) { Text("Grant Microphone & Notifications") }
+                    Spacer(Modifier.height(8.dp))
+                }
                 OutlinedButton(
                     onClick = {
                         try {

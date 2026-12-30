@@ -80,13 +80,17 @@ class OpenAppTool(
         if (pkgRaw.isNotEmpty()) return listOf(pkgRaw)
         val app = appRaw.trim().lowercase()
         if (app.isEmpty()) return emptyList()
-        if (app == "phone") return listOf("com.google.android.dialer", "com.android.dialer")
-        ALLOWED_APPS[app]?.let { return listOf(it) }
+        val canonical = APP_ALIASES[app] ?: app
+        if (canonical == "phone") return listOf("com.google.android.dialer", "com.android.dialer")
+        if (canonical == "whatsapp") return listOf("com.whatsapp", "com.whatsapp.w4b")
+        ALLOWED_APPS[canonical]?.let { return listOf(it) }
         val launchable = com.mobiagent.ai.apps.AppCatalog(context).listLaunchable()
         val match = launchable.firstOrNull {
-            it.label.lowercase() == app
+            it.label.lowercase() == canonical
         } ?: launchable.firstOrNull {
-            it.label.lowercase().startsWith(app)
+            it.label.lowercase().startsWith(canonical)
+        } ?: launchable.firstOrNull {
+            it.label.lowercase().contains(canonical)
         }
         return listOfNotNull(match?.packageName)
     }
@@ -105,7 +109,7 @@ class OpenAppTool(
         if (launchable.isEmpty()) return "Package not installed or not launchable: ${packages.joinToString()}"
         val allowed = runCatching { kotlinx.coroutines.runBlocking { allowlist() } }.getOrDefault(emptySet())
         if (launchable.none { it in allowed }) {
-            return "App is not in the MobiAgent allowlist. Enable it in Settings > App Allowlist before opening."
+            return "App (${launchable.joinToString()}) is installed, but not enabled in MobiAgent's App Allowlist. Open the Apps tab and allow it first."
         }
         return null
     }
@@ -124,11 +128,11 @@ class OpenAppTool(
         val pm = context.packageManager
         val allowedLaunchable = packages.filter { it in allowed && pm.getLaunchIntentForPackage(it) != null }
         if (allowedLaunchable.isEmpty()) {
-            val installed = packages.any { pm.getLaunchIntentForPackage(it) != null }
-            return if (installed) {
+            val installedLaunchable = packages.filter { pm.getLaunchIntentForPackage(it) != null }
+            return if (installedLaunchable.isNotEmpty()) {
                 ToolResult(
                     false,
-                    "App is not in the MobiAgent allowlist. Enable it in Settings > App Allowlist before opening.",
+                    "App (${installedLaunchable.joinToString()}) is installed, but not enabled in MobiAgent's App Allowlist. Open the Apps tab and allow it first.",
                     errorCode = ToolErrorCode.PERMISSION_REQUIRED
                 )
             } else {
@@ -172,6 +176,20 @@ class OpenAppTool(
     }
 
     companion object {
+        val APP_ALIASES: Map<String, String> = mapOf(
+            "واٹس ایپ" to "whatsapp",
+            "وٹس ایپ" to "whatsapp",
+            "whats app" to "whatsapp",
+            "wa" to "whatsapp",
+            "whatsapp business" to "whatsapp business",
+            "کروم" to "chrome",
+            "یوٹیوب" to "youtube",
+            "سیٹنگز" to "settings",
+            "میپس" to "maps",
+            "جی میل" to "gmail",
+            "فون" to "phone",
+            "کیلنڈر" to "calendar"
+        )
         val ALLOWED_APPS: Map<String, String> = linkedMapOf(
             "chrome" to "com.android.chrome",
             "browser" to "com.android.chrome",
@@ -181,7 +199,8 @@ class OpenAppTool(
             "maps" to "com.google.android.apps.maps",
             "phone" to "com.google.android.dialer",
             "calendar" to "com.google.android.calendar",
-            "whatsapp" to "com.whatsapp"
+            "whatsapp" to "com.whatsapp",
+            "whatsapp business" to "com.whatsapp.w4b"
         )
         val ALLOWED_PACKAGES: Set<String> = ALLOWED_APPS.values.toSet() + "com.android.dialer"
     }
@@ -359,12 +378,11 @@ class WhatsAppSendTool(
         if (text.isEmpty()) return "Provide 'text' (message body)"
         if (text.length > 4096) return "Message is too long (max 4096 characters)."
         val pm = context.packageManager
-        if (pm.getLaunchIntentForPackage("com.whatsapp") == null) {
-            return "WhatsApp is not installed on this device."
-        }
+        val whatsappPkg = listOf("com.whatsapp", "com.whatsapp.w4b").firstOrNull { pm.getLaunchIntentForPackage(it) != null }
+            ?: return "WhatsApp is not installed on this device."
         val allowed = runCatching { prefsStore?.let { kotlinx.coroutines.runBlocking { allowlist() } } }.getOrNull()
-        if (allowed != null && "com.whatsapp" !in allowed) {
-            return "WhatsApp is not in the MobiAgent allowlist. Enable it in Settings > App Allowlist first."
+        if (allowed != null && whatsappPkg !in allowed) {
+            return "WhatsApp ($whatsappPkg) is installed, but not enabled in MobiAgent's App Allowlist. Open the Apps tab and allow it first."
         }
         return null
     }

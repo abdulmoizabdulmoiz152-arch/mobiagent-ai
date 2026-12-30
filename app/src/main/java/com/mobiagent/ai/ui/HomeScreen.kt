@@ -177,7 +177,7 @@ fun HomeScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                if (ui.thinking) {
+                if (ui.thinking || ui.voiceCommandRunning) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                         Spacer(Modifier.width(8.dp))
@@ -294,9 +294,9 @@ fun HomeScreen(
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             Button(
                 onClick = viewModel::submitCommand,
-                enabled = !ui.thinking && ui.draftCommand.isNotBlank()
-            ) { Text(if (ui.thinking) "Working…" else "Send") }
-            if (ui.thinking || ui.isSpeaking || ui.isListening) {
+                enabled = !ui.thinking && !ui.voiceCommandRunning && ui.draftCommand.isNotBlank()
+            ) { Text(if (ui.thinking || ui.voiceCommandRunning) "Working…" else "Send") }
+            if (ui.thinking || ui.voiceCommandRunning || ui.isSpeaking || ui.isListening) {
                 TextButton(onClick = viewModel::stopTask) { Text("Stop") }
             }
         }

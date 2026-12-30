@@ -18,6 +18,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         AppForegroundState.isVisible = true
+        viewModel.refreshPermissionStatuses()
     }
 
     override fun onPause() {

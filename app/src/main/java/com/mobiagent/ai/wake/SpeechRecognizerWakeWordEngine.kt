@@ -26,6 +26,9 @@ class SpeechRecognizerWakeWordEngine(
 
     @Volatile
     private var running = false
+    @Volatile
+    override var lastWakeWasFinal: Boolean = false
+        private set
 
     private var recognizer: SpeechRecognizer? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -129,6 +132,7 @@ class SpeechRecognizerWakeWordEngine(
                         if (stale()) return
                         listeningNow = false
                         consecutiveErrors++
+                        android.util.Log.w("MobiVoice", "fallback wake stt error=$error count=$consecutiveErrors")
                         if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
                             val message = when (error) {
                                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
@@ -136,6 +140,9 @@ class SpeechRecognizerWakeWordEngine(
                                 SpeechRecognizer.ERROR_NETWORK,
                                 SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
                                     "Wake-word recognition needs network (or install the offline model in Settings)."
+                                SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+                                SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ->
+                                    "Wake-word recognition language is unavailable on this device. Install the offline model in Settings."
                                 else ->
                                     "Wake-word recognition is failing ($error). Install the offline model in Settings."
                             }
@@ -161,6 +168,7 @@ class SpeechRecognizerWakeWordEngine(
                         val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                             ?.firstOrNull().orEmpty()
                         if (WakeWordMatcher.matches(text, wakePhrase)) {
+                            lastWakeWasFinal = true
                             running = false
                             runCatching { recognizer?.stopListening() }
                             onWakeCallback?.invoke(text)
@@ -174,6 +182,7 @@ class SpeechRecognizerWakeWordEngine(
                         val text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                             ?.firstOrNull().orEmpty()
                         if (WakeWordMatcher.matches(text, wakePhrase)) {
+                            lastWakeWasFinal = false
                             running = false
                             runCatching { recognizer?.stopListening() }
                             onWakeCallback?.invoke(text)

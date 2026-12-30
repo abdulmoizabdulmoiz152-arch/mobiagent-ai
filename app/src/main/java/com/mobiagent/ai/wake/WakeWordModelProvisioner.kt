@@ -32,7 +32,8 @@ data class WakeWordModelSpec(
     val licenseUrl: String,
     val maxUncompressedBytes: Long = 250L * 1024 * 1024,
     val maxEntries: Int = 500,
-    val markerRelativePath: String = "conf/model.conf"
+    val markerRelativePath: String = "conf/model.conf",
+    val requiredPaths: List<String> = listOf(markerRelativePath)
 )
 
 object WakeWordModelProvisioner {
@@ -43,7 +44,14 @@ object WakeWordModelProvisioner {
         expectedSha256 = "30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498",
         sizeBytes = 41_205_931L,
         licenseName = "Apache License 2.0",
-        licenseUrl = "https://www.apache.org/licenses/LICENSE-2.0"
+        licenseUrl = "https://www.apache.org/licenses/LICENSE-2.0",
+        requiredPaths = listOf(
+            "conf/model.conf",
+            "am/final.mdl",
+            "graph/HCLr.fst",
+            "graph/Gr.fst",
+            "ivector/final.ie"
+        )
     )
 
     fun modelRoot(context: Context): File = File(context.filesDir, "vosk-models")
@@ -51,8 +59,12 @@ object WakeWordModelProvisioner {
     fun modelDir(context: Context, spec: WakeWordModelSpec): File = File(modelRoot(context), spec.name)
 
     fun isModelDirectoryValid(dir: File, spec: WakeWordModelSpec = SPEC): Boolean {
-        val marker = File(dir, spec.markerRelativePath)
-        return dir.isDirectory && marker.isFile && marker.length() > 0
+        if (!dir.isDirectory) return false
+        val paths = spec.requiredPaths.ifEmpty { listOf(spec.markerRelativePath) }
+        return paths.all { rel ->
+            val file = File(dir, rel)
+            file.isFile && file.length() > 0L
+        }
     }
 
     fun isInstalled(context: Context, spec: WakeWordModelSpec = SPEC): Boolean =

@@ -23,8 +23,15 @@ class MobiAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() = Unit
 
+    override fun onUnbind(intent: android.content.Intent?): Boolean {
+        if (instance === this) instance = null
+        AccessibilityServiceHolder.controller?.checkServiceEnabled()
+        return super.onUnbind(intent)
+    }
+
     override fun onDestroy() {
         if (instance === this) instance = null
+        AccessibilityServiceHolder.controller?.checkServiceEnabled()
         super.onDestroy()
     }
 

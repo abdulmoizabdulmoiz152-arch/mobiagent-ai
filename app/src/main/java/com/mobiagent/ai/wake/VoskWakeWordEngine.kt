@@ -25,11 +25,22 @@ class VoskWakeWordEngine(
 
     private val running = AtomicBoolean(false)
     private val wakeDelivered = AtomicBoolean(false)
+    private val recorderReleased = AtomicBoolean(false)
+    @Volatile override var lastWakeWasFinal: Boolean = false
+        private set
     private var thread: Thread? = null
     @Volatile private var recorder: AudioRecord? = null
     private val sampleRate = 16000
 
     override val isRunning: Boolean get() = running.get()
+
+    private fun releaseRecorderOnce(record: AudioRecord?) {
+        if (record == null) return
+        if (recorderReleased.compareAndSet(false, true)) {
+            runCatching { record.stop() }
+            runCatching { record.release() }
+        }
+    }
 
     override fun start(
         onWake: (String) -> Unit,
@@ -47,6 +58,7 @@ class VoskWakeWordEngine(
         }
         running.set(true)
         wakeDelivered.set(false)
+        recorderReleased.set(false)
         thread = Thread {
             var model: Model? = null
             var recognizer: Recognizer? = null
@@ -103,13 +115,15 @@ class VoskWakeWordEngine(
                         break
                     }
                     if (read == 0) continue
-                    val partialOrFinal = if (recognizer.acceptWaveForm(buffer, read)) {
+                    val isFinal = recognizer.acceptWaveForm(buffer, read)
+                    val partialOrFinal = if (isFinal) {
                         runCatching { JSONObject(recognizer.result).optString("text") }.getOrDefault("")
                     } else {
                         runCatching { JSONObject(recognizer.partialResult).optString("partial") }.getOrDefault("")
                     }
                     if (WakeWordMatcher.matches(partialOrFinal, wakePhrase)) {
                         if (wakeDelivered.compareAndSet(false, true)) {
+                            lastWakeWasFinal = isFinal
                             runCatching { onWake(partialOrFinal) }
                         }
                     }
@@ -122,8 +136,7 @@ class VoskWakeWordEngine(
                 if (wasRunning && failure != null) {
                     runCatching { onError(failure) }
                 }
-                runCatching { record?.stop() }
-                runCatching { record?.release() }
+                releaseRecorderOnce(record)
                 recorder = null
                 runCatching { recognizer?.close() }
                 runCatching { model?.close() }
@@ -144,11 +157,11 @@ class VoskWakeWordEngine(
             runCatching { t.join(700) }
             if (t.isAlive) {
                 // Force-unblock read() on devices where stop() alone does not wake the thread.
-                runCatching { activeRecorder?.release() }
+                releaseRecorderOnce(activeRecorder)
                 runCatching { t.join(300) }
             }
         }
-        runCatching { activeRecorder?.release() }
+        releaseRecorderOnce(activeRecorder)
         thread = null
         recorder = null
         wakeDelivered.set(false)

@@ -4,9 +4,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -14,6 +16,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import com.mobiagent.ai.data.PreferencesStore
 
@@ -26,8 +29,17 @@ fun AppRoot(
     var tab by rememberSaveable { mutableIntStateOf(0) }
     val ui by viewModel.uiState.collectAsState()
 
-    // Show onboarding on first launch; after completion, show the main app.
-    val prefs by prefsStore.prefs.collectAsState(initial = com.mobiagent.ai.data.UserPrefs())
+    // Wait for persisted DataStore prefs before choosing Onboarding vs Home (prevents startup flash).
+    val prefsOrNull by prefsStore.prefs.collectAsState(initial = null)
+    val prefs = prefsOrNull
+    if (prefs == null) {
+        Surface(modifier = Modifier.fillMaxSize()) {
+            Box(contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
+            }
+        }
+        return
+    }
     val showOnboarding = !prefs.hasCompletedOnboarding
 
     if (showOnboarding) {

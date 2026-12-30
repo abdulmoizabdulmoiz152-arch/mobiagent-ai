@@ -2,10 +2,11 @@ package com.mobiagent.ai.ui
 
 import android.Manifest
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings as AndroidSettings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -19,7 +20,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -28,6 +28,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -39,7 +40,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.mobiagent.ai.apps.AppCatalog
 import com.mobiagent.ai.data.PreferencesStore
 import com.mobiagent.ai.wake.WakeWordModelProvisioner
@@ -58,12 +61,21 @@ fun SettingsScreen(
     var settingsLaunchError by remember { mutableStateOf<String?>(null) }
     var screenDuration by remember(ui.screenDurationSec) { mutableStateOf(ui.screenDurationSec) }
     var voiceIdentity by remember(ui.voiceIdentity) { mutableStateOf(ui.voiceIdentity) }
-    var allowlist by remember(ui.appAllowlist) { mutableStateOf(ui.appAllowlist) }
-    val apps = remember { appCatalog.listLaunchable() }
-    val micGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-    val notificationsGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-    } else true
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        viewModel.refreshPermissionStatuses()
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) viewModel.refreshPermissionStatuses()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    val micGranted = ui.micGranted
+    val notificationsGranted = ui.notificationsGranted
 
     Column(
         modifier = Modifier
@@ -240,9 +252,15 @@ fun SettingsScreen(
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Android App Control & Accessibility", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "Accessibility service: ${if (ui.accessibilityEnabled) "ENABLED" else "disabled"}",
+                    "Enabled in Settings: ${if (ui.accessibilityEnabledInSettings) "YES" else "NO"} · " +
+                        "Connected: ${if (ui.accessibilityConnected) "YES" else "NO"}",
                     style = MaterialTheme.typography.bodySmall,
-                    fontWeight = FontWeight.SemiBold
+                    fontWeight = FontWeight.SemiBold,
+                    color = when {
+                        ui.accessibilityConnected -> MaterialTheme.colorScheme.primary
+                        ui.accessibilityEnabledInSettings -> MaterialTheme.colorScheme.tertiary
+                        else -> MaterialTheme.colorScheme.error
+                    }
                 )
                 Text(
                     "Accessibility is a system-wide Android toggle; MobiAgent additionally restricts actions to its app allowlist and blocks banking/payment/credential apps. " +
@@ -252,7 +270,7 @@ fun SettingsScreen(
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = viewModel::openAccessibilitySettings) { Text("Open Accessibility Settings") }
-                    OutlinedButton(onClick = viewModel::refreshAccessibilityStatus) { Text("Refresh status") }
+                    OutlinedButton(onClick = viewModel::refreshPermissionStatuses) { Text("Refresh status") }
                 }
             }
         }
@@ -297,73 +315,63 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.bodySmall
                 )
                 Text(
-                    "Accessibility service: ${if (ui.accessibilityEnabled) "enabled" else "disabled"} — required only for on-screen app actions.",
+                    "Accessibility: Settings=${if (ui.accessibilityEnabledInSettings) "enabled" else "disabled"} · Connected=${if (ui.accessibilityConnected) "yes" else "no"} — required only for on-screen app actions and foreground verification.",
                     style = MaterialTheme.typography.bodySmall
                 )
                 Text(
                     "Speech recognition available: ${if (ui.sttAvailable) "yes" else "no (use text input)"}. No contacts or location permissions are requested.",
                     style = MaterialTheme.typography.bodySmall
                 )
-                OutlinedButton(onClick = {
-                    try {
-                        val intent = Intent(
-                            AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                            Uri.parse("package:${context.packageName}")
-                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        context.startActivity(intent)
-                        settingsLaunchError = null
-                    } catch (e: Exception) {
-                        settingsLaunchError = "Could not open Android app settings. Open Settings manually from your app launcher."
-                    }
-                }) { Text("Open Android app settings") }
+                if (!micGranted || !notificationsGranted) {
+                    Button(onClick = {
+                        val toRequest = buildList {
+                            if (!micGranted) add(Manifest.permission.RECORD_AUDIO)
+                            if (!notificationsGranted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                add(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                        }.toTypedArray()
+                        if (toRequest.isNotEmpty()) permissionLauncher.launch(toRequest)
+                    }) { Text("Request missing permissions") }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = {
+                        try {
+                            val intent = Intent(
+                                AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:${context.packageName}")
+                            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            context.startActivity(intent)
+                            settingsLaunchError = null
+                        } catch (e: Exception) {
+                            settingsLaunchError = "Could not open Android app settings. Open Settings manually from your app launcher."
+                        }
+                    }) { Text("Android app settings") }
+                    OutlinedButton(onClick = viewModel::refreshPermissionStatuses) { Text("Refresh") }
+                }
                 settingsLaunchError?.let { message ->
                     Text(message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                 }
             }
         }
 
-        // App Allowlist
+        // App Allowlist (all launchable apps, saved immediately)
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("App Allowlist", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "MobiAgent only acts within apps you allow here. Apps are shown under Android package-visibility rules.",
+                    "MobiAgent only opens and acts within apps selected here. Changes save immediately. " +
+                        "All user-launchable installed apps are listed below (no 40-app limit).",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                if (apps.isEmpty()) {
-                    Text("No launchable apps detected.", style = MaterialTheme.typography.bodySmall)
-                } else {
-                    apps.take(40).forEach { app ->
-                        val isSelected = app.packageName in allowlist
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Checkbox(
-                                checked = isSelected,
-                                onCheckedChange = { checked ->
-                                    allowlist = if (checked) allowlist + app.packageName else allowlist - app.packageName
-                                }
-                            )
-                            Column {
-                                Text(app.packageName, style = MaterialTheme.typography.bodyMedium)
-                                Text(app.label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                            Spacer(Modifier.weight(1f))
-                        }
-                    }
-                }
-                if (apps.isNotEmpty()) {
-                    OutlinedButton(
-                        onClick = { allowlist = apps.map { it.packageName }.toSet() },
-                        enabled = allowlist != apps.map { it.packageName }.toSet()
-                    ) { Text("Allow all listed apps") }
-                }
-                Button(
-                    onClick = { viewModel.setAppAllowlist(allowlist) },
-                    enabled = allowlist != ui.appAllowlist
-                ) { Text(if (allowlist == ui.appAllowlist) "App allowlist saved" else "Save app allowlist") }
+                AppSelector(
+                    appCatalog = appCatalog,
+                    selectedPackages = ui.appAllowlist,
+                    onSelectionChange = { updated -> viewModel.setAppAllowlist(updated) },
+                    modifier = Modifier.fillMaxWidth(),
+                    listModifier = Modifier.fillMaxWidth().height(360.dp),
+                    showLaunchButton = false
+                )
             }
         }
 
@@ -465,7 +473,7 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.bodySmall
                 )
                 Text(
-                    "Wake word: ${if (ui.wakeModelInstalled) "Vosk model installed (runtime unverified on this device)" else "SpeechRecognizer fallback (Vosk model not installed)"} · Accessibility: ${if (ui.accessibilityEnabled) "enabled" else "disabled"}",
+                    "Wake word: ${if (ui.wakeModelInstalled) "Vosk model installed (runtime unverified on this device)" else "SpeechRecognizer fallback (Vosk model not installed)"} · Accessibility: Settings=${if (ui.accessibilityEnabledInSettings) "enabled" else "disabled"}, Connected=${if (ui.accessibilityConnected) "yes" else "no"}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

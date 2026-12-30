@@ -125,7 +125,7 @@ class ApprovalNotifier(
 
     companion object {
         const val CHANNEL_ID = "mobiagent_approvals"
-        const val NOTIFICATION_ID = 43
+        const val NOTIFICATION_ID = 44
         const val ACTION_SHOW_APPROVAL = "com.mobiagent.ai.action.SHOW_APPROVAL"
         const val ACTION_APPROVE = "com.mobiagent.ai.action.APPROVE_PENDING"
         const val ACTION_DENY = "com.mobiagent.ai.action.DENY_PENDING"

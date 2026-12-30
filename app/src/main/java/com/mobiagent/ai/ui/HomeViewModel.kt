@@ -95,6 +95,11 @@ data class AgentUiState(
     val wakeModelProgress: String = "",
     val wakeModelMessage: String? = null,
     val accessibilityEnabled: Boolean = false,
+    val accessibilityEnabledInSettings: Boolean = false,
+    val accessibilityConnected: Boolean = false,
+    val micGranted: Boolean = false,
+    val notificationsGranted: Boolean = true,
+    val voiceCommandRunning: Boolean = false,
     val performanceReport: String = "Tap Refresh to measure current memory, storage and battery.",
     val performanceBusy: Boolean = false,
     val lastCacheFreed: String? = null,
@@ -246,17 +251,12 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         }
         launchSafely {
             container.voice.isListening.collect { listening ->
-                _uiState.update {
-                    it.copy(
-                        isListening = listening,
-                        statusLine = when {
-                            listening -> "LISTENING — speak now"
-                            !it.assistantOn -> "OFF — assistant inactive"
-                            it.thinking -> it.statusLine
-                            else -> "READY — type or speak a command"
-                        }
-                    )
-                }
+                _uiState.update { it.copy(isListening = listening) }
+            }
+        }
+        launchSafely {
+            container.voiceCommandBusy.collect { busy ->
+                _uiState.update { it.copy(voiceCommandRunning = busy) }
             }
         }
         launchSafely {
@@ -287,21 +287,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                             com.mobiagent.ai.assistant.AssistantState.RETURNING_TO_LISTENING -> true
                             else -> false
                         },
-                        statusLine = when (state) {
-                            com.mobiagent.ai.assistant.AssistantState.OFF -> "OFF — assistant inactive"
-                            com.mobiagent.ai.assistant.AssistantState.STARTING -> "STARTING — activating assistant"
-                            com.mobiagent.ai.assistant.AssistantState.INITIALIZING -> "INITIALIZING WAKE WORD…"
-                            com.mobiagent.ai.assistant.AssistantState.LISTENING_FOR_WAKE_WORD -> "LISTENING FOR \"HEY MOBI\""
-                            com.mobiagent.ai.assistant.AssistantState.WAKE_WORD_DETECTED -> "WAKE WORD DETECTED"
-                            com.mobiagent.ai.assistant.AssistantState.CAPTURING_USER_SPEECH -> "CAPTURING YOUR SPEECH"
-                            com.mobiagent.ai.assistant.AssistantState.TRANSCRIBING -> "TRANSCRIBING…"
-                            com.mobiagent.ai.assistant.AssistantState.PROCESSING_AI_REQUEST -> "PROCESSING AI REQUEST…"
-                            com.mobiagent.ai.assistant.AssistantState.SPEAKING_RESPONSE -> "SPEAKING RESPONSE…"
-                            com.mobiagent.ai.assistant.AssistantState.RETURNING_TO_LISTENING -> "RETURNING TO WAKE LISTENING…"
-                            com.mobiagent.ai.assistant.AssistantState.PERMISSION_REQUIRED -> "PERMISSION REQUIRED — allow microphone, then tap Turn ON"
-                            com.mobiagent.ai.assistant.AssistantState.ERROR -> "ERROR — see message below"
-                            com.mobiagent.ai.assistant.AssistantState.STOPPING -> "STOPPING…"
-                        }
+                        statusLine = statusLineForState(state)
                     )
                 }
             }
@@ -348,11 +334,21 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                 _uiState.update { it.copy(accessibilityEnabled = enabled) }
             }
         }
+        launchSafely {
+            container.accessibilityController.isEnabledInSettings.collect { inSettings ->
+                _uiState.update { it.copy(accessibilityEnabledInSettings = inSettings) }
+            }
+        }
+        launchSafely {
+            container.accessibilityController.isConnected.collect { connected ->
+                _uiState.update { it.copy(accessibilityConnected = connected) }
+            }
+        }
         // Initial local status loading (non-network).
         refreshWakeStatus()
         refreshProviderStatuses()
+        refreshPermissionStatuses()
         launchSafely {
-            container.accessibilityController.checkServiceEnabled()
             _uiState.update {
                 it.copy(externalStatuses = container.externalToolRegistry.list())
             }
@@ -578,7 +574,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                 it.copy(
                     hasApiKey = true,
                     connectionResult = null,
-                    statusLine = if (it.assistantOn) "READY — type or speak a command" else "Gemini key saved (encrypted)"
+                    statusLine = if (it.assistantOn) statusLineForState(it.assistantState) else "Gemini key saved (encrypted)"
                 )
             }
             refreshProviderStatuses()
@@ -656,7 +652,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
 
     fun submitCommand() {
         val text = _uiState.value.draftCommand.trim()
-        if (text.isEmpty() || _uiState.value.thinking) return
+        if (text.isEmpty() || _uiState.value.thinking || _uiState.value.voiceCommandRunning) return
         val key = try {
             container.secretStore.load(KEY_NAME)?.reveal()
         } catch (e: Exception) {
@@ -763,7 +759,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                         } else {
                             state.copy(
                                 thinking = false,
-                                statusLine = if (state.assistantOn) "READY — type or speak a command" else "OFF — assistant inactive"
+                                statusLine = statusLineForState(state.assistantState)
                             )
                         }
                     }
@@ -830,7 +826,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
             it.copy(
                 thinking = false,
                 isListening = false,
-                statusLine = if (it.assistantOn) "READY — stopped" else "OFF — assistant inactive",
+                statusLine = statusLineForState(it.assistantState),
                 messages = if (wasThinking) {
                     it.messages + ChatMessage(id = nextMessageId++, fromUser = false, text = "Stopped.")
                 } else it.messages
@@ -1198,7 +1194,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                     _uiState.update {
                         it.copy(
                             thinking = false,
-                            statusLine = if (it.assistantOn) "READY — type or speak a command" else "OFF — assistant inactive"
+                            statusLine = statusLineForState(it.assistantState)
                         )
                     }
                 }
@@ -1306,12 +1302,56 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    // --- Accessibility ---
+    // --- Accessibility & Permissions ---
+
+    fun refreshPermissionStatuses() {
+        val ctx = getApplication<Application>()
+        val mic = androidx.core.content.ContextCompat.checkSelfPermission(
+            ctx,
+            android.Manifest.permission.RECORD_AUDIO
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        val notif = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                ctx,
+                android.Manifest.permission.POST_NOTIFICATIONS
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        } else true
+        val enabled = runCatching { container.accessibilityController.checkServiceEnabled() }.getOrDefault(false)
+        val inSettings = container.accessibilityController.isEnabledInSettings.value
+        val connected = container.accessibilityController.isConnected.value
+        val stt = container.voice.sttAvailable
+        val wakeInstalled = runCatching { WakeWordModelProvisioner.isInstalled(ctx) }.getOrDefault(false)
+        _uiState.update {
+            it.copy(
+                micGranted = mic,
+                notificationsGranted = notif,
+                accessibilityEnabled = enabled,
+                accessibilityEnabledInSettings = inSettings,
+                accessibilityConnected = connected,
+                sttAvailable = stt,
+                wakeModelInstalled = wakeInstalled
+            )
+        }
+    }
 
     fun refreshAccessibilityStatus() {
-        launchSafely {
-            container.accessibilityController.checkServiceEnabled()
-        }
+        refreshPermissionStatuses()
+    }
+
+    private fun statusLineForState(state: com.mobiagent.ai.assistant.AssistantState): String = when (state) {
+        com.mobiagent.ai.assistant.AssistantState.OFF -> "OFF — assistant inactive"
+        com.mobiagent.ai.assistant.AssistantState.STARTING -> "STARTING — activating assistant"
+        com.mobiagent.ai.assistant.AssistantState.INITIALIZING -> "INITIALIZING WAKE WORD…"
+        com.mobiagent.ai.assistant.AssistantState.LISTENING_FOR_WAKE_WORD -> "LISTENING FOR \"HEY MOBI\""
+        com.mobiagent.ai.assistant.AssistantState.WAKE_WORD_DETECTED -> "WAKE WORD DETECTED"
+        com.mobiagent.ai.assistant.AssistantState.CAPTURING_USER_SPEECH -> "CAPTURING YOUR SPEECH"
+        com.mobiagent.ai.assistant.AssistantState.TRANSCRIBING -> "TRANSCRIBING…"
+        com.mobiagent.ai.assistant.AssistantState.PROCESSING_AI_REQUEST -> "PROCESSING AI REQUEST…"
+        com.mobiagent.ai.assistant.AssistantState.SPEAKING_RESPONSE -> "SPEAKING RESPONSE…"
+        com.mobiagent.ai.assistant.AssistantState.RETURNING_TO_LISTENING -> "RETURNING TO WAKE LISTENING…"
+        com.mobiagent.ai.assistant.AssistantState.PERMISSION_REQUIRED -> "PERMISSION REQUIRED — allow microphone, then tap Turn ON"
+        com.mobiagent.ai.assistant.AssistantState.ERROR -> "ERROR — see message below"
+        com.mobiagent.ai.assistant.AssistantState.STOPPING -> "STOPPING…"
     }
 
     fun openAccessibilitySettings() {

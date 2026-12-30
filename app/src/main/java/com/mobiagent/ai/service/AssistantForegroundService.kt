@@ -30,10 +30,15 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class AssistantForegroundService : Service() {
     private lateinit var container: com.mobiagent.ai.AppContainer
-    private var wakeEngine: LocalWakeWordEngine? = null
+    private val wakeLock = Any()
+    @Volatile private var wakeEngine: LocalWakeWordEngine? = null
+    private val wakeGeneration = AtomicLong(0L)
+    private val voskRepairAttempted = AtomicBoolean(false)
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var notificationJob: Job? = null
     private var wakeSetupJob: Job? = null
@@ -113,6 +118,7 @@ class AssistantForegroundService : Service() {
                 }
             }
         }
+        voskRepairAttempted.set(false)
         container.stateStore.set(AssistantState.INITIALIZING)
         container.conversationManager.onReturnToWake = {
             if (container.stateStore.get() != AssistantState.OFF &&
@@ -185,15 +191,33 @@ class AssistantForegroundService : Service() {
         } else {
             SpeechRecognizerWakeWordEngine(this, "hey mobi")
         }
+        val generation = synchronized(wakeLock) {
+            if (wakeEngine?.isRunning == true) return
+            wakeEngine = engine
+            wakeGeneration.incrementAndGet()
+        }
         val onWake: (String) -> Unit = { phrase ->
             // Release the wake-word microphone off the main thread, then hand off to capture.
             // This guarantees a single microphone owner before SpeechRecognizer starts.
             Thread {
+                val accepted = synchronized(wakeLock) {
+                    if (wakeGeneration.get() != generation || wakeEngine !== engine) {
+                        false
+                    } else {
+                        true
+                    }
+                }
+                if (!accepted) return@Thread
                 stopWakeEngine()
+                val inlineCommand = if (engine.lastWakeWasFinal) {
+                    com.mobiagent.ai.wake.WakeWordMatcher.commandAfterWake(phrase, "hey mobi")
+                } else {
+                    null
+                }
                 mainHandler.post {
                     if (container.stateStore.get() == AssistantState.OFF) return@post
                     container.stateStore.set(AssistantState.WAKE_WORD_DETECTED)
-                    container.conversationManager.onWake(phrase)
+                    container.conversationManager.onWake(phrase, inlineCommand)
                 }
             }.apply {
                 name = "mobiagent-wake-handoff"
@@ -203,16 +227,38 @@ class AssistantForegroundService : Service() {
         }
         val onError: (String) -> Unit = { message ->
             mainHandler.post {
-                if (container.conversationManager.isActive()) {
-                    stopWakeEngine()
-                    container.stateStore.set(AssistantState.ERROR)
-                    container.notifyVoice(message)
+                val isCurrent = synchronized(wakeLock) {
+                    wakeGeneration.get() == generation && wakeEngine === engine
                 }
+                if (!isCurrent) return@post
+                if (!container.conversationManager.isActive()) return@post
+                stopWakeEngine()
+                // If the local Vosk model failed to load once, try one clean re-extract from bundled assets.
+                val looksLikeModelError = useVosk && message.contains("model", ignoreCase = true)
+                if (looksLikeModelError && voskRepairAttempted.compareAndSet(false, true)) {
+                    android.util.Log.w("MobiVoice", "Vosk load error; attempting one clean re-extract from bundled assets")
+                    container.notifyVoice("Repairing offline wake-word model…")
+                    wakeSetupJob?.cancel()
+                    wakeSetupJob = serviceScope.launch {
+                        runCatching {
+                            withContext(Dispatchers.IO) {
+                                WakeWordModelProvisioner.modelDir(applicationContext).deleteRecursively()
+                            }
+                        }
+                        prepareWakeWordThenStart()
+                    }
+                    return@post
+                }
+                container.stateStore.set(AssistantState.ERROR)
+                container.notifyVoice(message)
             }
         }
         val onReady: () -> Unit = {
             mainHandler.post {
-                if (wakeEngine === engine &&
+                val isCurrent = synchronized(wakeLock) {
+                    wakeGeneration.get() == generation && wakeEngine === engine
+                }
+                if (isCurrent &&
                     container.conversationManager.isActive() &&
                     !container.conversationManager.isBusy
                 ) {
@@ -226,22 +272,21 @@ class AssistantForegroundService : Service() {
                     }
                     android.util.Log.i(
                         "MobiVoice",
-                        "wake microphone ready (${if (useVosk) "vosk-local" else "platform-speech-fallback"})"
+                        "wake microphone ready (${if (useVosk) "vosk-local" else "platform-speech-fallback"}) gen=$generation"
                     )
                 }
             }
         }
-        wakeEngine = engine
         val started = runCatching { engine.start(onWake, onError, onReady) }.isSuccess
         if (started) {
-            android.util.Log.i("MobiVoice", "wake engine start requested: ${if (useVosk) "vosk-local" else "platform-speech-fallback"}")
+            android.util.Log.i("MobiVoice", "wake engine start requested: ${if (useVosk) "vosk-local" else "platform-speech-fallback"} gen=$generation")
         } else {
             val detail = if (useVosk) {
                 "Wake-word engine could not start with the installed model. Re-download it in Settings."
             } else {
                 "Wake-word engine could not start; install the wake-word model in Settings."
             }
-            android.util.Log.e("MobiVoice", "wake engine failed to start (vosk=$useVosk)")
+            android.util.Log.e("MobiVoice", "wake engine failed to start (vosk=$useVosk) gen=$generation")
             stopWakeEngine()
             container.stateStore.set(AssistantState.ERROR)
             container.notifyVoice(detail)
@@ -249,8 +294,13 @@ class AssistantForegroundService : Service() {
     }
 
     private fun stopWakeEngine() {
-        runCatching { wakeEngine?.stop() }
-        wakeEngine = null
+        val engineToStop = synchronized(wakeLock) {
+            wakeGeneration.incrementAndGet()
+            val current = wakeEngine
+            wakeEngine = null
+            current
+        }
+        runCatching { engineToStop?.stop() }
     }
 
     private fun stopAssistant() {

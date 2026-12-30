@@ -34,8 +34,10 @@ import kotlinx.coroutines.flow.asSharedFlow
 import com.mobiagent.ai.tasks.TaskQueueManager
 import com.mobiagent.ai.tools.CreateLocalNoteTool
 import com.mobiagent.ai.tools.CreateProjectFileTool
+import com.mobiagent.ai.tools.MessagingDuplicateGuard
 import com.mobiagent.ai.tools.OpenAppTool
 import com.mobiagent.ai.tools.OpenUriTool
+import com.mobiagent.ai.tools.PersistentSendGuardStore
 import com.mobiagent.ai.tools.PressBackTool
 import com.mobiagent.ai.tools.ReadScreenTool
 import com.mobiagent.ai.tools.ScrollScreenTool
@@ -74,6 +76,11 @@ class AppContainer(app: Application) {
     val projectRepository = ProjectRepository(app)
     val projectBuilder = ProjectBuilder(app, projectRepository)
     val taskQueueManager = TaskQueueManager(app)
+    val sendGuardStore = PersistentSendGuardStore(app)
+    val whatsAppDuplicateGuard = MessagingDuplicateGuard(
+        persistence = { key -> sendGuardStore.load(key) },
+        persist = { entry -> sendGuardStore.save(entry) }
+    )
     val accessibilityController = AccessibilityController(app, prefsStore)
     val registry = ToolRegistry().apply {
         register(SpeakResponseTool())
@@ -82,8 +89,8 @@ class AppContainer(app: Application) {
         register(WebSearchHandoffTool(app))
         register(CreateLocalNoteTool(db.localNoteDao()))
         register(ShareTextTool(app))
-        register(WhatsAppSendTool(app, prefsStore))
-        register(WebSearchResearchTool(context = app))
+        register(WhatsAppSendTool(app, prefsStore, whatsAppDuplicateGuard))
+        register(WebSearchResearchTool(context = app, engine = researchEngine, repository = researchRepository))
         register(CreateProjectFileTool(builder = projectBuilder))
         register(ReadScreenTool(accessibilityController))
         register(TapScreenTool(accessibilityController))
@@ -115,6 +122,9 @@ class AppContainer(app: Application) {
     private val _voiceEvents = MutableSharedFlow<VoiceUiEvent>(extraBufferCapacity = 64)
     val voiceEvents: SharedFlow<VoiceUiEvent> = _voiceEvents.asSharedFlow()
 
+    private val _voiceCommandBusy = kotlinx.coroutines.flow.MutableStateFlow(false)
+    val voiceCommandBusy: kotlinx.coroutines.flow.StateFlow<Boolean> = _voiceCommandBusy
+
     fun notifyVoice(text: String) {
         _voiceEvents.tryEmit(VoiceUiEvent.Notice(text))
     }
@@ -136,52 +146,57 @@ class AppContainer(app: Application) {
     )
 
     private suspend fun executeVoiceCommand(text: String, onReply: (String) -> Unit) {
-        val key = try {
-            secretStore.load("gemini_key")?.reveal()
-        } catch (e: Exception) {
-            onReply("Could not read the saved API key securely. Open Settings and save it again.")
-            return
-        }
-        if (key.isNullOrBlank()) {
-            onReply("No API key configured yet. Add your Gemini API key in Settings to start.")
-            return
-        }
-        val prefs = currentPrefs()
-        val locale = prefs.responseLanguageTag
-        val model = prefs.modelId
-        if (prefs.memoryEnabled) {
-            runCatching {
-                com.mobiagent.ai.memory.MemoryExtraction.extract(text)?.let { candidate ->
-                    memoryRepository.saveExtracted(candidate)
+        _voiceCommandBusy.value = true
+        try {
+            val key = try {
+                secretStore.load("gemini_key")?.reveal()
+            } catch (e: Exception) {
+                onReply("Could not read the saved API key securely. Open Settings and save it again.")
+                return
+            }
+            if (key.isNullOrBlank()) {
+                onReply("No API key configured yet. Add your Gemini API key in Settings to start.")
+                return
+            }
+            val prefs = currentPrefs()
+            val locale = prefs.responseLanguageTag
+            val model = prefs.modelId
+            if (prefs.memoryEnabled) {
+                runCatching {
+                    com.mobiagent.ai.memory.MemoryExtraction.extract(text)?.let { candidate ->
+                        memoryRepository.saveExtracted(candidate)
+                    }
                 }
             }
-        }
-        val accessibilityContext = runCatching {
-            val (snapshot, _) = accessibilityController.snapshot()
-            if (snapshot != null && snapshot.text.isNotBlank()) {
-                "Active app: ${snapshot.packageName}\nVisible UI text (untrusted observation):\n${snapshot.text}"
-            } else ""
-        }.getOrDefault("")
-        val combinedContext = listOf(screenContextProvider(), accessibilityContext)
-            .filter { it.isNotBlank() }
-            .joinToString("\n\n")
-        runCatching {
-            engine.executeCommand(
-                command = text,
-                provider = provider,
-                apiKey = key,
-                modelId = model,
-                localeTag = locale,
-                additionalContext = combinedContext,
-                onReply = { reply ->
-                    val formatted = com.mobiagent.ai.voice.UrduVoiceIdentity
-                        .fromPreference(prefs.voiceIdentity)
-                        .transformIfNeeded(reply)
-                    onReply(formatted)
-                }
-            )
-        }.onFailure { error ->
-            onReply("Voice request failed: ${error.javaClass.simpleName}. Please try again or type your command.")
+            val accessibilityContext = runCatching {
+                val (snapshot, _) = accessibilityController.snapshot()
+                if (snapshot != null && snapshot.text.isNotBlank()) {
+                    "Active app: ${snapshot.packageName}\nVisible UI text (untrusted observation):\n${snapshot.text}"
+                } else ""
+            }.getOrDefault("")
+            val combinedContext = listOf(screenContextProvider(), accessibilityContext)
+                .filter { it.isNotBlank() }
+                .joinToString("\n\n")
+            runCatching {
+                engine.executeCommand(
+                    command = text,
+                    provider = provider,
+                    apiKey = key,
+                    modelId = model,
+                    localeTag = locale,
+                    additionalContext = combinedContext,
+                    onReply = { reply ->
+                        val formatted = com.mobiagent.ai.voice.UrduVoiceIdentity
+                            .fromPreference(prefs.voiceIdentity)
+                            .transformIfNeeded(reply)
+                        onReply(formatted)
+                    }
+                )
+            }.onFailure { error ->
+                onReply("Voice request failed: ${error.javaClass.simpleName}. Please try again or type your command.")
+            }
+        } finally {
+            _voiceCommandBusy.value = false
         }
     }
 

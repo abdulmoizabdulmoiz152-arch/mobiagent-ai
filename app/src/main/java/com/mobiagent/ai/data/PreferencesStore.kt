@@ -36,7 +36,7 @@ data class UserPrefs(
 
 /** Single source of truth for per-app allowlist parsing and enforcement. */
 object AllowlistPolicy {
-    const val MAX_ENTRIES = 200
+    const val MAX_ENTRIES = 500
 
     fun parse(raw: String): Set<String> = raw.split(',')
         .asSequence()

@@ -32,6 +32,7 @@ object WakeWordMatcher {
         return aliasesFor(wakePhrase).any { phrase ->
             normTranscript == phrase ||
                 normTranscript.startsWith("$phrase ") ||
+                normTranscript.endsWith(" $phrase") ||
                 normTranscript.contains(" $phrase ")
         }
     }
@@ -39,10 +40,13 @@ object WakeWordMatcher {
     /** Returns text spoken after the wake phrase, if any (e.g., "hey mobi open chrome" -> "open chrome"). */
     fun commandAfterWake(transcript: String, wakePhrase: String = "hey mobi"): String? {
         val normTranscript = normalize(transcript)
+        if (normTranscript.isEmpty()) return null
         val matched = aliasesFor(wakePhrase)
             .mapNotNull { phrase ->
-                val index = normTranscript.indexOf(phrase)
-                if (index >= 0) phrase to index else null
+                val regex = Regex("""(?:^|\s)${Regex.escape(phrase)}(?:\s|$)""")
+                val match = regex.find(normTranscript) ?: return@mapNotNull null
+                val startIdx = normTranscript.indexOf(phrase, match.range.first)
+                if (startIdx >= 0) phrase to startIdx else null
             }
             .minByOrNull { it.second }
             ?: return null
