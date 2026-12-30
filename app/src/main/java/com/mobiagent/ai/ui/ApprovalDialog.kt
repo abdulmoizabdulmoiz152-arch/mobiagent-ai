@@ -41,7 +41,9 @@ fun ApprovalDialog(
             pending.editableKeys.associateWith { key -> originalPayload?.optString(key).orEmpty() }
         )
     }
-    val isMessaging = pending.toolId == "whatsapp_send" || pending.toolId == "share_text_to_app"
+    val isMessaging = pending.toolId == "whatsapp_send" ||
+        pending.toolId == "whatsapp_prepare_message" ||
+        pending.toolId == "share_text_to_app"
 
     AlertDialog(
         onDismissRequest = onCancel,
@@ -61,10 +63,11 @@ fun ApprovalDialog(
                     pending.editableKeys.forEach { key ->
                         val label = when (key) {
                             "recipient" -> "Recipient phone number"
+                            "recipient_name" -> "Recipient contact name"
                             "text" -> "Message text"
                             else -> key
                         }
-                        val isSingleLine = key == "recipient"
+                        val isSingleLine = key == "recipient" || key == "recipient_name"
                         OutlinedTextField(
                             value = draftValues[key].orEmpty(),
                             onValueChange = { newValue ->

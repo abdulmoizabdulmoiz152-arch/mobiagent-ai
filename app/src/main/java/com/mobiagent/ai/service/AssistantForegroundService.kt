@@ -18,6 +18,7 @@ import androidx.core.content.ContextCompat
 import com.mobiagent.ai.MobiAgentApplication
 import com.mobiagent.ai.MainActivity
 import com.mobiagent.ai.assistant.AssistantState
+import com.mobiagent.ai.voice.VoiceDiagnostics
 import com.mobiagent.ai.wake.LocalWakeWordEngine
 import com.mobiagent.ai.wake.SpeechRecognizerWakeWordEngine
 import com.mobiagent.ai.wake.VoskWakeWordEngine
@@ -28,6 +29,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
@@ -39,6 +41,7 @@ class AssistantForegroundService : Service() {
     @Volatile private var wakeEngine: LocalWakeWordEngine? = null
     private val wakeGeneration = AtomicLong(0L)
     private val voskRepairAttempted = AtomicBoolean(false)
+    private val voskFallbackActivated = AtomicBoolean(false)
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var notificationJob: Job? = null
     private var wakeSetupJob: Job? = null
@@ -68,6 +71,8 @@ class AssistantForegroundService : Service() {
         }
         val micGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
+        VoiceDiagnostics.clearError()
+        VoiceDiagnostics.record("Service", "onStartCommand micGranted=$micGranted alreadyActive=${container.conversationManager.isActive()}")
         val alreadyActive = container.conversationManager.isActive()
         if (!alreadyActive) container.stateStore.set(AssistantState.STARTING)
         // Always call startForeground immediately after startForegroundService() to satisfy
@@ -88,8 +93,9 @@ class AssistantForegroundService : Service() {
                 type
             )
             foregroundStarted = true
+            VoiceDiagnostics.record("Service", "foreground started type=$type")
         } catch (e: Throwable) {
-            android.util.Log.e("AssistantFGS", "startForeground failed: ${e.javaClass.simpleName}: ${e.message}", e)
+            VoiceDiagnostics.record("Service", "startForeground failed: ${e.javaClass.simpleName}: ${e.message}", isError = true)
             container.stateStore.set(AssistantState.ERROR)
             stopSelf()
             return START_NOT_STICKY
@@ -119,6 +125,7 @@ class AssistantForegroundService : Service() {
             }
         }
         voskRepairAttempted.set(false)
+        voskFallbackActivated.set(false)
         container.stateStore.set(AssistantState.INITIALIZING)
         container.conversationManager.onReturnToWake = {
             if (container.stateStore.get() != AssistantState.OFF &&
@@ -152,68 +159,92 @@ class AssistantForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     /** Ensures the verified offline Vosk model is installed (bundled in APK assets), then starts wake listening. */
-    private fun prepareWakeWordThenStart() {
+    private fun prepareWakeWordThenStart(forcePlatformFallback: Boolean = false) {
         if (wakeEngine?.isRunning == true) return
         if (container.stateStore.get() == AssistantState.OFF) return
         wakeSetupJob?.cancel()
         wakeSetupJob = serviceScope.launch {
-            if (!runCatching { WakeWordModelProvisioner.isInstalled(this@AssistantForegroundService) }.getOrDefault(false)) {
-                container.stateStore.set(AssistantState.INITIALIZING)
-                container.notifyVoice("Preparing offline wake-word model…")
-                val result = runCatching {
-                    withContext(Dispatchers.IO) {
-                        WakeWordModelDownloader(applicationContext).installBundledFromAssets()
+            val mode = runCatching { container.prefsStore.prefs.first().wakeEngineMode }.getOrDefault("auto")
+            val skipVosk = forcePlatformFallback || mode == "platform" || voskFallbackActivated.get()
+            if (!skipVosk) {
+                if (!runCatching { WakeWordModelProvisioner.isInstalled(this@AssistantForegroundService) }.getOrDefault(false)) {
+                    container.stateStore.set(AssistantState.INITIALIZING)
+                    VoiceDiagnostics.setModelStatus("extracting")
+                    VoiceDiagnostics.record("VoskModel", "installing bundled model from APK assets")
+                    container.notifyVoice("Preparing offline wake-word model…")
+                    val startMs = System.currentTimeMillis()
+                    val result = runCatching {
+                        withContext(Dispatchers.IO) {
+                            WakeWordModelDownloader(applicationContext).installBundledFromAssets()
+                        }
+                    }.getOrElse { WakeWordModelProvisioner.ProvisionResult.Failure("Install threw ${it.javaClass.simpleName}") }
+                    if (container.stateStore.get() == AssistantState.OFF) return@launch
+                    if (result is WakeWordModelProvisioner.ProvisionResult.Failure) {
+                        VoiceDiagnostics.setModelStatus("failed")
+                        VoiceDiagnostics.record("VoskModel", "bundled install failed: ${result.message}", isError = true)
+                        if (mode == "vosk") {
+                            container.stateStore.set(AssistantState.ERROR)
+                            container.notifyVoice("Offline wake model failed: ${result.message}")
+                            return@launch
+                        }
+                        container.notifyVoice("Offline wake model unavailable (${result.message}); using platform speech.")
+                    } else {
+                        VoiceDiagnostics.setModelStatus("installed")
+                        VoiceDiagnostics.record("VoskModel", "bundled model installed in ${System.currentTimeMillis() - startMs}ms")
                     }
-                }.getOrNull()
-                if (container.stateStore.get() == AssistantState.OFF) return@launch
-                if (result is WakeWordModelProvisioner.ProvisionResult.Failure) {
-                    android.util.Log.w("MobiVoice", "bundled wake model install failed: ${result.message}")
-                    container.notifyVoice("Offline wake model unavailable (${result.message}); trying platform speech.")
+                } else {
+                    VoiceDiagnostics.setModelStatus("installed")
+                    VoiceDiagnostics.record("VoskModel", "model already installed and validated")
                 }
             }
-            startWakeEngine()
+            startWakeEngine(mode = mode, forcePlatformFallback = skipVosk)
         }
     }
 
-    private fun startWakeEngine() {
+    private fun startWakeEngine(mode: String = "auto", forcePlatformFallback: Boolean = false) {
         if (wakeEngine?.isRunning == true) return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             container.stateStore.set(AssistantState.PERMISSION_REQUIRED)
+            VoiceDiagnostics.record("Permission", "RECORD_AUDIO denied at wake start", isError = true)
             container.notifyVoice("Microphone permission is required for hands-free listening.")
             return
         }
         // Do not start wake listening mid-turn.
         if (container.conversationManager.isBusy) return
         val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-        val useVosk = runCatching { WakeWordModelProvisioner.isInstalled(this) }.getOrDefault(false)
+        val voskInstalled = !forcePlatformFallback &&
+            runCatching { WakeWordModelProvisioner.isInstalled(this) }.getOrDefault(false)
+        val useVosk = voskInstalled && mode != "platform"
+        val userLang = runCatching { kotlinx.coroutines.runBlocking { container.prefsStore.prefs.first().responseLanguageTag } }.getOrDefault("en-US")
         val engine: LocalWakeWordEngine = if (useVosk) {
             VoskWakeWordEngine(this, "hey mobi")
         } else {
-            SpeechRecognizerWakeWordEngine(this, "hey mobi")
+            // Platform fallback uses English for the "Hey Mobi" phrase unless user explicitly requested Urdu.
+            SpeechRecognizerWakeWordEngine(this, "hey mobi", if (userLang.startsWith("ur")) "ur-PK" else "en-US")
         }
+        val engineLabel = if (useVosk) "vosk-local" else "platform-speech-fallback"
         val generation = synchronized(wakeLock) {
             if (wakeEngine?.isRunning == true) return
             wakeEngine = engine
             wakeGeneration.incrementAndGet()
         }
         val onWake: (String) -> Unit = { phrase ->
+            val detectedAt = System.currentTimeMillis()
             // Release the wake-word microphone off the main thread, then hand off to capture.
             // This guarantees a single microphone owner before SpeechRecognizer starts.
             Thread {
                 val accepted = synchronized(wakeLock) {
-                    if (wakeGeneration.get() != generation || wakeEngine !== engine) {
-                        false
-                    } else {
-                        true
-                    }
+                    wakeGeneration.get() == generation && wakeEngine === engine
                 }
                 if (!accepted) return@Thread
                 stopWakeEngine()
+                val releaseMs = System.currentTimeMillis() - detectedAt
                 val inlineCommand = if (engine.lastWakeWasFinal) {
                     com.mobiagent.ai.wake.WakeWordMatcher.commandAfterWake(phrase, "hey mobi")
                 } else {
                     null
                 }
+                VoiceDiagnostics.record("Wake", "mic released in ${releaseMs}ms; inline=${!inlineCommand.isNullOrBlank()}")
                 mainHandler.post {
                     if (container.stateStore.get() == AssistantState.OFF) return@post
                     container.stateStore.set(AssistantState.WAKE_WORD_DETECTED)
@@ -233,10 +264,11 @@ class AssistantForegroundService : Service() {
                 if (!isCurrent) return@post
                 if (!container.conversationManager.isActive()) return@post
                 stopWakeEngine()
+                VoiceDiagnostics.record("WakeError", "engine=$engineLabel msg=$message", isError = true)
                 // If the local Vosk model failed to load once, try one clean re-extract from bundled assets.
                 val looksLikeModelError = useVosk && message.contains("model", ignoreCase = true)
                 if (looksLikeModelError && voskRepairAttempted.compareAndSet(false, true)) {
-                    android.util.Log.w("MobiVoice", "Vosk load error; attempting one clean re-extract from bundled assets")
+                    VoiceDiagnostics.record("VoskModel", "load error; attempting one clean re-extract from bundled assets")
                     container.notifyVoice("Repairing offline wake-word model…")
                     wakeSetupJob?.cancel()
                     wakeSetupJob = serviceScope.launch {
@@ -245,8 +277,15 @@ class AssistantForegroundService : Service() {
                                 WakeWordModelProvisioner.modelDir(applicationContext).deleteRecursively()
                             }
                         }
-                        prepareWakeWordThenStart()
+                        prepareWakeWordThenStart(forcePlatformFallback = false)
                     }
+                    return@post
+                }
+                // In Auto mode, fall back transparently to platform SpeechRecognizer if Vosk still fails to load.
+                if (looksLikeModelError && mode == "auto" && voskFallbackActivated.compareAndSet(false, true)) {
+                    VoiceDiagnostics.record("Wake", "falling back to platform SpeechRecognizer after Vosk failure")
+                    container.notifyVoice("Offline wake model could not load ($message); switching to platform speech recognition.")
+                    prepareWakeWordThenStart(forcePlatformFallback = true)
                     return@post
                 }
                 container.stateStore.set(AssistantState.ERROR)
@@ -270,24 +309,28 @@ class AssistantForegroundService : Service() {
                     ) {
                         container.stateStore.set(AssistantState.LISTENING_FOR_WAKE_WORD)
                     }
-                    android.util.Log.i(
-                        "MobiVoice",
-                        "wake microphone ready (${if (useVosk) "vosk-local" else "platform-speech-fallback"}) gen=$generation"
-                    )
+                    VoiceDiagnostics.record("Wake", "LISTENING active engine=$engineLabel gen=$generation")
                 }
             }
         }
-        val started = runCatching { engine.start(onWake, onError, onReady) }.isSuccess
+        val started = runCatching { engine.start(onWake, onError, onReady) }
+            .onFailure { err ->
+                VoiceDiagnostics.record("WakeError", "start threw ($engineLabel): ${err.javaClass.simpleName}: ${err.message}", isError = true)
+            }.isSuccess
         if (started) {
-            android.util.Log.i("MobiVoice", "wake engine start requested: ${if (useVosk) "vosk-local" else "platform-speech-fallback"} gen=$generation")
+            VoiceDiagnostics.record("Wake", "engine start requested: $engineLabel mode=$mode gen=$generation")
         } else {
             val detail = if (useVosk) {
                 "Wake-word engine could not start with the installed model. Re-download it in Settings."
             } else {
-                "Wake-word engine could not start; install the wake-word model in Settings."
+                "Wake-word engine could not start; check microphone permission and speech recognition service."
             }
-            android.util.Log.e("MobiVoice", "wake engine failed to start (vosk=$useVosk) gen=$generation")
             stopWakeEngine()
+            if (useVosk && mode == "auto" && voskFallbackActivated.compareAndSet(false, true)) {
+                container.notifyVoice("Offline wake engine failed to start; switching to platform speech recognition.")
+                prepareWakeWordThenStart(forcePlatformFallback = true)
+                return
+            }
             container.stateStore.set(AssistantState.ERROR)
             container.notifyVoice(detail)
         }
@@ -311,6 +354,8 @@ class AssistantForegroundService : Service() {
         container.conversationManager.stop()
         container.approvals.cancelPending()
         container.stateStore.set(AssistantState.OFF)
+        VoiceDiagnostics.setEngine("none", "none", 0)
+        VoiceDiagnostics.record("Service", "assistant stopped and microphone released")
     }
 
     private fun notificationTextFor(state: AssistantState): String = when (state) {

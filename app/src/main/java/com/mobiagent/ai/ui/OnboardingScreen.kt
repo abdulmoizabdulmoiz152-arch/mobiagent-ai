@@ -175,7 +175,7 @@ fun OnboardingScreen(
                         "Connected=${if (accessibilityConnected) "YES" else "NO"} — required only for on-screen actions and foreground verification."
                 )
                 Text(
-                    "Screen capture consent is shown by Android only when you start Screen Share. No contacts, location, or storage permissions are requested.",
+                    "Screen capture consent is shown by Android only when you start Screen Share. Contacts is optional (requested only if you enable saved-contact lookup in Settings). No location or storage permissions are requested.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

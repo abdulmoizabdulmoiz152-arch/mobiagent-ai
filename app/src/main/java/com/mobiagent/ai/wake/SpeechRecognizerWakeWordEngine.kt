@@ -10,6 +10,7 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import androidx.core.content.ContextCompat
+import com.mobiagent.ai.voice.VoiceDiagnostics
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -118,21 +119,32 @@ class SpeechRecognizerWakeWordEngine(
                         if (stale()) return
                         listeningNow = true
                         consecutiveErrors = 0
+                        VoiceDiagnostics.setEngine("platform-speech-fallback", "SPEECH_RECOGNIZER", 0)
+                        VoiceDiagnostics.record("PlatformWake", "onReadyForSpeech lang=$languageTag")
                         // Only report ready once the platform recognizer actually owns the mic.
                         if (readyDelivered.compareAndSet(false, true)) {
                             onReadyCallback?.let { runCatching { it() } }
                         }
                     }
-                    override fun onBeginningOfSpeech() {}
-                    override fun onRmsChanged(rmsdB: Float) {}
+                    override fun onBeginningOfSpeech() {
+                        if (!stale()) VoiceDiagnostics.record("PlatformWake", "onBeginningOfSpeech")
+                    }
+                    override fun onRmsChanged(rmsdB: Float) {
+                        if (!stale() && rmsdB > 0f) {
+                            val norm = (rmsdB / 10f).coerceIn(0f, 1f)
+                            VoiceDiagnostics.recordAudioFrame(norm, norm > 0.05f)
+                        }
+                    }
                     override fun onBufferReceived(buffer: ByteArray?) {}
-                    override fun onEndOfSpeech() {}
+                    override fun onEndOfSpeech() {
+                        if (!stale()) VoiceDiagnostics.record("PlatformWake", "onEndOfSpeech")
+                    }
 
                     override fun onError(error: Int) {
                         if (stale()) return
                         listeningNow = false
                         consecutiveErrors++
-                        android.util.Log.w("MobiVoice", "fallback wake stt error=$error count=$consecutiveErrors")
+                        VoiceDiagnostics.record("PlatformWake", "onError code=$error count=$consecutiveErrors", isError = true)
                         if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
                             val message = when (error) {
                                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
@@ -167,9 +179,14 @@ class SpeechRecognizerWakeWordEngine(
                         consecutiveErrors = 0
                         val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                             ?.firstOrNull().orEmpty()
+                        if (text.isNotBlank()) {
+                            VoiceDiagnostics.setLastWakeTranscript(text)
+                            VoiceDiagnostics.record("PlatformWake", "final: \"$text\"")
+                        }
                         if (WakeWordMatcher.matches(text, wakePhrase)) {
                             lastWakeWasFinal = true
                             running = false
+                            VoiceDiagnostics.record("Wake", "MATCHED (platform final): \"$text\"")
                             runCatching { recognizer?.stopListening() }
                             onWakeCallback?.invoke(text)
                             return
@@ -181,9 +198,13 @@ class SpeechRecognizerWakeWordEngine(
                         if (stale()) return
                         val text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                             ?.firstOrNull().orEmpty()
+                        if (text.isNotBlank()) {
+                            VoiceDiagnostics.setLastWakeTranscript(text)
+                        }
                         if (WakeWordMatcher.matches(text, wakePhrase)) {
                             lastWakeWasFinal = false
                             running = false
+                            VoiceDiagnostics.record("Wake", "MATCHED (platform partial): \"$text\"")
                             runCatching { recognizer?.stopListening() }
                             onWakeCallback?.invoke(text)
                         }

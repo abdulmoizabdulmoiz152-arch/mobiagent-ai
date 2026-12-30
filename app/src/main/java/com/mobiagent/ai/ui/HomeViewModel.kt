@@ -99,6 +99,8 @@ data class AgentUiState(
     val accessibilityConnected: Boolean = false,
     val micGranted: Boolean = false,
     val notificationsGranted: Boolean = true,
+    val contactsGranted: Boolean = false,
+    val wakeEngineMode: String = "auto",
     val voiceCommandRunning: Boolean = false,
     val performanceReport: String = "Tap Refresh to measure current memory, storage and battery.",
     val performanceBusy: Boolean = false,
@@ -237,6 +239,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                         memoryLocalOnly = prefs.memoryLocalOnly,
                         cloudSyncOptIn = prefs.cloudSyncOptIn,
                         appAllowlist = prefs.allowedPackages,
+                        wakeEngineMode = prefs.wakeEngineMode,
                         screenDurationSec = if (it.screenShareActive) it.screenDurationSec else prefs.screenShareDurationSec
                     )
                 }
@@ -895,6 +898,18 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun setWakeEngineMode(mode: String) {
+        val normalized = com.mobiagent.ai.data.PreferencesStore.normalizeWakeEngineMode(mode)
+        _uiState.update { it.copy(wakeEngineMode = normalized) }
+        savePreference("Could not save the wake engine mode.") {
+            container.prefsStore.setWakeEngineMode(normalized)
+        }
+    }
+
+    fun clearVoiceDiagnostics() {
+        com.mobiagent.ai.voice.VoiceDiagnostics.clear()
+    }
+
     // --- Memory ---
 
     fun refreshMemories(query: String = "") {
@@ -1319,12 +1334,17 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         val enabled = runCatching { container.accessibilityController.checkServiceEnabled() }.getOrDefault(false)
         val inSettings = container.accessibilityController.isEnabledInSettings.value
         val connected = container.accessibilityController.isConnected.value
+        val contacts = androidx.core.content.ContextCompat.checkSelfPermission(
+            ctx,
+            android.Manifest.permission.READ_CONTACTS
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
         val stt = container.voice.sttAvailable
         val wakeInstalled = runCatching { WakeWordModelProvisioner.isInstalled(ctx) }.getOrDefault(false)
         _uiState.update {
             it.copy(
                 micGranted = mic,
                 notificationsGranted = notif,
+                contactsGranted = contacts,
                 accessibilityEnabled = enabled,
                 accessibilityEnabledInSettings = inSettings,
                 accessibilityConnected = connected,
@@ -1460,6 +1480,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         }
         container.conversationManager.stop()
         container.stateStore.set(com.mobiagent.ai.assistant.AssistantState.OFF)
+        com.mobiagent.ai.voice.VoiceDiagnostics.clear()
         launchSafely(
             onError = {
                 _uiState.update {
@@ -1512,6 +1533,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                     memoryLocalOnly = true,
                     cloudSyncOptIn = false,
                     appAllowlist = emptySet(),
+                    wakeEngineMode = "auto",
                     wakeModelInstalled = false,
                     wakeModelMessage = null,
                     screenAnalysisSummary = null,

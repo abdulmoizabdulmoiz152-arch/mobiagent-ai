@@ -52,6 +52,7 @@ fun HomeScreen(
 ) {
     val tasks by viewModel.tasks.collectAsState()
     val steps by viewModel.latestSteps.collectAsState()
+    val voiceDiag by com.mobiagent.ai.voice.VoiceDiagnostics.snapshot.collectAsState()
     val context = LocalContext.current
 
     val assistantPermissionLauncher = rememberLauncherForActivityResult(
@@ -175,6 +176,19 @@ fun HomeScreen(
                         "Say \"Hey Mobi\" — then speak your question. No buttons needed.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        "Mic: ${voiceDiag.audioSource} · ${voiceDiag.engineMode} · level=${"%.2f".format(voiceDiag.lastRms)}" +
+                            if (voiceDiag.lastWakeTranscript.isNotBlank()) " · heard: \"${voiceDiag.lastWakeTranscript}\"" else "",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (ui.assistantState == com.mobiagent.ai.assistant.AssistantState.ERROR && voiceDiag.lastError.isNotBlank()) {
+                    Text(
+                        voiceDiag.lastError,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error
                     )
                 }
                 if (ui.thinking || ui.voiceCommandRunning) {

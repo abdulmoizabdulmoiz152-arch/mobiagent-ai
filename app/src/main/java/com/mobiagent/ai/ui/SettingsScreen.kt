@@ -29,13 +29,16 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -76,6 +79,10 @@ fun SettingsScreen(
     }
     val micGranted = ui.micGranted
     val notificationsGranted = ui.notificationsGranted
+    val contactsGranted = ui.contactsGranted
+    val voiceDiag by com.mobiagent.ai.voice.VoiceDiagnostics.snapshot.collectAsState()
+    val clipboard = LocalClipboardManager.current
+    var diagCopied by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -225,6 +232,29 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.bodySmall,
                     fontWeight = FontWeight.SemiBold
                 )
+                Text("Wake engine mode", style = MaterialTheme.typography.labelLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = ui.wakeEngineMode == "auto",
+                        onClick = { viewModel.setWakeEngineMode("auto") },
+                        label = { Text("Auto") }
+                    )
+                    FilterChip(
+                        selected = ui.wakeEngineMode == "vosk",
+                        onClick = { viewModel.setWakeEngineMode("vosk") },
+                        label = { Text("Vosk offline") }
+                    )
+                    FilterChip(
+                        selected = ui.wakeEngineMode == "platform",
+                        onClick = { viewModel.setWakeEngineMode("platform") },
+                        label = { Text("Platform STT") }
+                    )
+                }
+                Text(
+                    "Auto uses offline Vosk first and falls back to Android SpeechRecognizer only if Vosk fails to load. Turn Assistant OFF and ON to apply changes.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 if (ui.wakeModelBusy) {
                     Text("Installing & verifying: ${ui.wakeModelProgress}", style = MaterialTheme.typography.bodySmall)
                 }
@@ -319,7 +349,11 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.bodySmall
                 )
                 Text(
-                    "Speech recognition available: ${if (ui.sttAvailable) "yes" else "no (use text input)"}. No contacts or location permissions are requested.",
+                    "Speech recognition available: ${if (ui.sttAvailable) "yes" else "no (use text input)"}.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text(
+                    "Contacts (optional): ${if (contactsGranted) "granted" else "not granted"} — used only when you ask to message a saved contact by name (e.g., \"send a message to Mukarram\"). No location permissions are requested.",
                     style = MaterialTheme.typography.bodySmall
                 )
                 if (!micGranted || !notificationsGranted) {
@@ -332,6 +366,11 @@ fun SettingsScreen(
                         }.toTypedArray()
                         if (toRequest.isNotEmpty()) permissionLauncher.launch(toRequest)
                     }) { Text("Request missing permissions") }
+                }
+                if (!contactsGranted) {
+                    OutlinedButton(onClick = {
+                        permissionLauncher.launch(arrayOf(Manifest.permission.READ_CONTACTS))
+                    }) { Text("Allow Contacts (optional)") }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = {
@@ -482,6 +521,23 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                Spacer(Modifier.height(6.dp))
+                Text("Live Voice Diagnostics (privacy-safe; no API keys or audio stored)", style = MaterialTheme.typography.labelLarge)
+                Text(
+                    voiceDiag.summaryReport(),
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = {
+                        clipboard.setText(AnnotatedString(voiceDiag.summaryReport()))
+                        diagCopied = true
+                    }) { Text(if (diagCopied) "Copied" else "Copy voice log") }
+                    TextButton(onClick = {
+                        viewModel.clearVoiceDiagnostics()
+                        diagCopied = false
+                    }) { Text("Clear log") }
+                }
             }
         }
 

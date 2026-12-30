@@ -28,7 +28,8 @@ data class UserPrefs(
     val memoryLocalOnly: Boolean = true,
     val cloudSyncOptIn: Boolean = false,
     val requireSendApproval: Boolean = true,
-    val fallbackProviderId: String = ""
+    val fallbackProviderId: String = "",
+    val wakeEngineMode: String = "auto"
 ) {
     val allowedPackages: Set<String>
         get() = AllowlistPolicy.parse(appAllowlist)
@@ -71,6 +72,7 @@ class PreferencesStore(private val context: Context) {
         val CLOUD_SYNC_OPT_IN = booleanPreferencesKey("cloud_sync_opt_in")
         val REQUIRE_SEND_APPROVAL = booleanPreferencesKey("require_send_approval")
         val FALLBACK_PROVIDER_ID = stringPreferencesKey("fallback_provider_id")
+        val WAKE_ENGINE_MODE = stringPreferencesKey("wake_engine_mode")
     }
 
     val prefs: Flow<UserPrefs> = context.dataStore.data
@@ -92,7 +94,8 @@ class PreferencesStore(private val context: Context) {
                 memoryLocalOnly = p[Keys.MEMORY_LOCAL_ONLY] ?: true,
                 cloudSyncOptIn = p[Keys.CLOUD_SYNC_OPT_IN] ?: false,
                 requireSendApproval = p[Keys.REQUIRE_SEND_APPROVAL] ?: true,
-                fallbackProviderId = p[Keys.FALLBACK_PROVIDER_ID] ?: ""
+                fallbackProviderId = p[Keys.FALLBACK_PROVIDER_ID] ?: "",
+                wakeEngineMode = normalizeWakeEngineMode(p[Keys.WAKE_ENGINE_MODE])
             )
         }
 
@@ -156,6 +159,10 @@ class PreferencesStore(private val context: Context) {
         context.dataStore.edit { it[Keys.FALLBACK_PROVIDER_ID] = providerId.trim().take(60) }
     }
 
+    suspend fun setWakeEngineMode(mode: String) {
+        context.dataStore.edit { it[Keys.WAKE_ENGINE_MODE] = normalizeWakeEngineMode(mode) }
+    }
+
     suspend fun clear() {
         context.dataStore.edit { it.clear() }
     }
@@ -165,6 +172,12 @@ class PreferencesStore(private val context: Context) {
             "masculine" -> "masculine"
             "feminine" -> "feminine"
             else -> "neutral"
+        }
+
+        fun normalizeWakeEngineMode(value: String?): String = when (value?.lowercase()) {
+            "vosk" -> "vosk"
+            "platform" -> "platform"
+            else -> "auto"
         }
     }
 }

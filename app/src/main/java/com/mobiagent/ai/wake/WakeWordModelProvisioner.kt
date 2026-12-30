@@ -96,16 +96,29 @@ object WakeWordArchive {
         if (spec.sizeBytes > 0 && zipFile.length() != spec.sizeBytes) {
             return "Model archive size mismatch (expected ${spec.sizeBytes} bytes, got ${zipFile.length()})."
         }
-        if (spec.expectedMd5.isNotBlank()) {
-            val md5 = checksum(zipFile, "MD5")
-            if (!md5.equals(spec.expectedMd5, ignoreCase = true)) {
-                return "Model archive MD5 verification failed."
+        if (spec.expectedMd5.isNotBlank() || spec.expectedSha256.isNotBlank()) {
+            val md5Digest = if (spec.expectedMd5.isNotBlank()) MessageDigest.getInstance("MD5") else null
+            val shaDigest = if (spec.expectedSha256.isNotBlank()) MessageDigest.getInstance("SHA-256") else null
+            FileInputStream(zipFile).use { input ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    md5Digest?.update(buf, 0, read)
+                    shaDigest?.update(buf, 0, read)
+                }
             }
-        }
-        if (spec.expectedSha256.isNotBlank()) {
-            val sha = checksum(zipFile, "SHA-256")
-            if (!sha.equals(spec.expectedSha256, ignoreCase = true)) {
-                return "Model archive SHA-256 verification failed."
+            if (md5Digest != null) {
+                val md5 = md5Digest.digest().joinToString("") { "%02x".format(it) }
+                if (!md5.equals(spec.expectedMd5, ignoreCase = true)) {
+                    return "Model archive MD5 verification failed."
+                }
+            }
+            if (shaDigest != null) {
+                val sha = shaDigest.digest().joinToString("") { "%02x".format(it) }
+                if (!sha.equals(spec.expectedSha256, ignoreCase = true)) {
+                    return "Model archive SHA-256 verification failed."
+                }
             }
         }
         var entries = 0
@@ -210,7 +223,7 @@ class WakeWordModelDownloader(
         if (isInstalled()) {
             return WakeWordModelProvisioner.ProvisionResult.Success(WakeWordModelProvisioner.modelDir(context, spec))
         }
-        val requiredFree = spec.sizeBytes * 3 + 16L * 1024 * 1024
+        val requiredFree = spec.sizeBytes * 2 + 24L * 1024 * 1024
         val free = freeBytesProvider(context)
         if (free in 1 until requiredFree) {
             return WakeWordModelProvisioner.ProvisionResult.Failure(
@@ -263,7 +276,7 @@ class WakeWordModelDownloader(
         if (isInstalled()) {
             return WakeWordModelProvisioner.ProvisionResult.Success(WakeWordModelProvisioner.modelDir(context, spec))
         }
-        val requiredFree = spec.sizeBytes * 3 + 16L * 1024 * 1024
+        val requiredFree = spec.sizeBytes * 2 + 24L * 1024 * 1024
         val free = freeBytesProvider(context)
         if (free in 1 until requiredFree) {
             return WakeWordModelProvisioner.ProvisionResult.Failure(

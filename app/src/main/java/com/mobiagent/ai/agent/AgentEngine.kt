@@ -192,6 +192,7 @@ class AgentEngine(
                 val hash = PolicyEngine.payloadHash(step.toolId, step.arguments)
                 val editableKeys = when (step.toolId) {
                     "whatsapp_send" -> listOf("recipient", "text")
+                    "whatsapp_prepare_message" -> listOf("recipient_name", "text")
                     "share_text_to_app", "type_text" -> listOf("text")
                     else -> emptyList()
                 }
@@ -469,6 +470,7 @@ class AgentEngine(
 
     private fun approvalTarget(toolId: String, args: org.json.JSONObject, fallback: String): String = when (toolId) {
         "whatsapp_send" -> "WhatsApp · ${args.optString("recipient").ifBlank { "recipient" }}"
+        "whatsapp_prepare_message" -> "WhatsApp · ${args.optString("recipient_name").ifBlank { "contact" }}"
         "share_text_to_app" -> "Android share sheet"
         "tap_screen" -> "Screen control: ${args.optString("text").ifBlank { args.optString("view_id") }}"
         "type_text" -> "Screen field: ${args.optString("field").ifBlank { "active field" }}"

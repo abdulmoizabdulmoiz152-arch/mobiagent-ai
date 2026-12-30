@@ -34,6 +34,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import com.mobiagent.ai.tasks.TaskQueueManager
 import com.mobiagent.ai.tools.CreateLocalNoteTool
 import com.mobiagent.ai.tools.CreateProjectFileTool
+import com.mobiagent.ai.tools.LookupContactTool
 import com.mobiagent.ai.tools.MessagingDuplicateGuard
 import com.mobiagent.ai.tools.OpenAppTool
 import com.mobiagent.ai.tools.OpenUriTool
@@ -48,7 +49,9 @@ import com.mobiagent.ai.tools.ToolRegistry
 import com.mobiagent.ai.tools.TypeTextTool
 import com.mobiagent.ai.tools.WebSearchHandoffTool
 import com.mobiagent.ai.tools.WebSearchResearchTool
+import com.mobiagent.ai.tools.WhatsAppPrepareMessageTool
 import com.mobiagent.ai.tools.WhatsAppSendTool
+import com.mobiagent.ai.contacts.ContactLookup
 import com.mobiagent.ai.voice.VoiceController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -81,6 +84,7 @@ class AppContainer(app: Application) {
         persistence = { key -> sendGuardStore.load(key) },
         persist = { entry -> sendGuardStore.save(entry) }
     )
+    val contactLookup = ContactLookup(app)
     val accessibilityController = AccessibilityController(app, prefsStore)
     val registry = ToolRegistry().apply {
         register(SpeakResponseTool())
@@ -89,7 +93,17 @@ class AppContainer(app: Application) {
         register(WebSearchHandoffTool(app))
         register(CreateLocalNoteTool(db.localNoteDao()))
         register(ShareTextTool(app))
+        register(LookupContactTool(contactLookup))
         register(WhatsAppSendTool(app, prefsStore, whatsAppDuplicateGuard))
+        register(
+            WhatsAppPrepareMessageTool(
+                context = app,
+                prefsStore = prefsStore,
+                accessibilityController = accessibilityController,
+                contactLookup = contactLookup,
+                duplicateGuard = whatsAppDuplicateGuard
+            )
+        )
         register(WebSearchResearchTool(context = app, engine = researchEngine, repository = researchRepository))
         register(CreateProjectFileTool(builder = projectBuilder))
         register(ReadScreenTool(accessibilityController))

@@ -8,6 +8,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Optional: requested only at runtime if the user enables contact-name lookup for messaging. -->
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
 
     <!-- Package visibility for speech, TTS, browser handoff and allowlisted apps (Android 11+). -->
     <queries>

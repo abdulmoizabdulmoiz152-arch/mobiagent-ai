@@ -16,6 +16,7 @@ import com.mobiagent.ai.assistant.AssistantState
 import com.mobiagent.ai.assistant.AssistantStateMachine
 import com.mobiagent.ai.assistant.AssistantStateStore
 import com.mobiagent.ai.voice.VoiceController
+import com.mobiagent.ai.voice.VoiceDiagnostics
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -294,6 +295,8 @@ class ConversationSessionManager(
             try {
                 if (!isTurnCurrent(generation)) return@launch
                 setState(AssistantState.PROCESSING_AI_REQUEST)
+                log("gemini request started (len=${cleaned.length})")
+                val aiStartMs = System.currentTimeMillis()
                 var reply: String? = null
                 val completed = withTimeoutOrNull(COMMAND_TIMEOUT_MS) {
                     executeCommand(cleaned) { response -> reply = response }
@@ -301,11 +304,12 @@ class ConversationSessionManager(
                 }
                 if (!isTurnCurrent(generation)) return@launch
                 if (completed == null) {
-                    log("voice command timed out")
+                    VoiceDiagnostics.record("AI", "voice command timed out", isError = true)
                     onNotice("The request timed out — returning to wake listening.")
                     return@launch
                 }
                 val finalReply = reply
+                log("gemini response received in ${System.currentTimeMillis() - aiStartMs}ms (len=${finalReply?.length ?: 0})")
                 if (finalReply.isNullOrBlank()) {
                     onNotice("No response was received from the assistant.")
                 } else {
@@ -313,13 +317,15 @@ class ConversationSessionManager(
                     setState(AssistantState.SPEAKING_RESPONSE)
                     if (ttsEnabledProvider()) {
                         spokeReply = true
+                        log("tts started")
                         speakAndWait(finalReply, generation)
+                        log("tts completed")
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                log("voice turn failed: ${e.javaClass.simpleName}: ${e.message}")
+                VoiceDiagnostics.record("Session", "voice turn failed: ${e.javaClass.simpleName}: ${e.message}", isError = true)
                 if (isTurnCurrent(generation)) {
                     onNotice("Voice request failed — please try again or type your command.")
                 }
@@ -456,7 +462,7 @@ class ConversationSessionManager(
     }
 
     private fun log(message: String) {
-        Log.i(TAG, message)
+        VoiceDiagnostics.record("Session", message)
     }
 
     companion object {
