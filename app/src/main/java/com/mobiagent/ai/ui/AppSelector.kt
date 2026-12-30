@@ -37,7 +37,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -222,14 +221,15 @@ private fun AppSelectorRow(
     onToggle: (Boolean) -> Unit,
     onLaunch: () -> Unit
 ) {
-    val iconBitmap by produceState<ImageBitmap?>(initialValue = iconCache.get(app.packageName), key1 = app.packageName) {
-        if (value == null) {
+    var iconBitmap by remember(app.packageName) { mutableStateOf(iconCache.get(app.packageName)) }
+    LaunchedEffect(app.packageName) {
+        if (iconBitmap == null) {
             val loaded = withContext(Dispatchers.IO) {
                 appCatalog.loadIcon(app.packageName)?.toBoundedBitmap(96)?.asImageBitmap()
             }
             if (loaded != null) {
                 iconCache.put(app.packageName, loaded)
-                value = loaded
+                iconBitmap = loaded
             }
         }
     }
