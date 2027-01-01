@@ -13,6 +13,7 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.mobiagent.ai.MobiAgentApplication
+import com.mobiagent.ai.util.FatalErrors
 
 class ScreenCaptureForegroundService : Service() {
     override fun onCreate() {
@@ -29,8 +30,9 @@ class ScreenCaptureForegroundService : Service() {
             val app = application as? MobiAgentApplication
             app?.container?.screenShareManager?.onServiceReady()
         } catch (e: Throwable) {
+            FatalErrors.rethrowIfFatal(e)
             android.util.Log.e("ScreenCaptureFGS", "onCreate failed: ${e.javaClass.simpleName}: ${e.message}", e)
-            runCatching { stopSelf() }
+            FatalErrors.runCatchingNonFatal { stopSelf() }
         }
     }
 
@@ -84,7 +86,7 @@ class ScreenCaptureForegroundService : Service() {
 
         /** Updates the ongoing screen-share notification text without changing its channel. */
         fun updateNotificationText(context: Context, text: String) {
-            runCatching {
+            FatalErrors.runCatchingNonFatal {
                 val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                 val stopPending = PendingIntent.getService(
                     context,

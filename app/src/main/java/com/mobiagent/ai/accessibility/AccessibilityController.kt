@@ -1,5 +1,6 @@
 package com.mobiagent.ai.accessibility
 
+import com.mobiagent.ai.util.FatalErrors
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -119,7 +120,7 @@ class AccessibilityController(
     }
 
     private fun isAccessibilityServiceEnabled(): Boolean {
-        val services = runCatching {
+        val services = FatalErrors.runCatchingNonFatal {
             Settings.Secure.getString(
                 context.contentResolver,
                 Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
@@ -132,7 +133,7 @@ class AccessibilityController(
         // Fallback via ComponentName normalization in case OEM formatted the string differently.
         val target = ComponentName(context.packageName, serviceClass)
         return services?.split(':')?.any { raw ->
-            runCatching { ComponentName.unflattenFromString(raw.trim()) == target }.getOrDefault(false)
+            FatalErrors.runCatchingNonFatal { ComponentName.unflattenFromString(raw.trim()) == target }.getOrDefault(false)
         } == true
     }
 
@@ -140,20 +141,20 @@ class AccessibilityController(
         val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK
         }
-        runCatching { context.startActivity(intent) }
+        FatalErrors.runCatchingNonFatal { context.startActivity(intent) }
     }
 
     suspend fun allowlist(): Set<String> =
-        runCatching { prefsStore.prefs.first().allowedPackages }.getOrDefault(emptySet())
+        FatalErrors.runCatchingNonFatal { prefsStore.prefs.first().allowedPackages }.getOrDefault(emptySet())
 
     fun allowlistBlocking(): Set<String> =
-        runCatching { kotlinx.coroutines.runBlocking { allowlist() } }.getOrDefault(emptySet())
+        FatalErrors.runCatchingNonFatal { kotlinx.coroutines.runBlocking { allowlist() } }.getOrDefault(emptySet())
 
     fun isAllowed(packageName: String): Boolean = allowlistBlocking().contains(packageName)
 
     private fun activeRoot(): AccessibilityNodeInfo? = MobiAccessibilityService.instance?.activeRoot()
 
-    fun activePackage(): String? = runCatching { activeRoot()?.packageName?.toString() }.getOrNull()
+    fun activePackage(): String? = FatalErrors.runCatchingNonFatal { activeRoot()?.packageName?.toString() }.getOrNull()
 
     fun isServiceConnected(): Boolean = MobiAccessibilityService.instance != null
 
@@ -239,10 +240,10 @@ class AccessibilityController(
             if (nodeCount >= 400 || sb.length >= 4000) return
             nodeCount++
             if (node.isEditable) editableCount++
-            val isPassword = runCatching { node.isPassword }.getOrDefault(false)
+            val isPassword = FatalErrors.runCatchingNonFatal { node.isPassword }.getOrDefault(false)
             val text = if (isPassword) "[password field hidden]" else node.text?.toString()?.trim().orEmpty()
             val desc = node.contentDescription?.toString()?.trim().orEmpty()
-            val hint = runCatching { node.hintText?.toString()?.trim().orEmpty() }.getOrDefault("")
+            val hint = FatalErrors.runCatchingNonFatal { node.hintText?.toString()?.trim().orEmpty() }.getOrDefault("")
             val shortId = node.viewIdResourceName?.substringAfterLast("/")?.take(32).orEmpty()
             val label = when {
                 text.isNotEmpty() -> text
@@ -267,7 +268,7 @@ class AccessibilityController(
                 visit(child, depth + 1)
             }
         }
-        runCatching { visit(root, 0) }
+        FatalErrors.runCatchingNonFatal { visit(root, 0) }
         val snapshot = AccessibilitySnapshot(
             packageName = pkg.orEmpty(),
             text = sb.toString().trim().take(4000),
@@ -337,7 +338,7 @@ class AccessibilityController(
                     if (node == null) {
                         lastError = "Target control is not actionable."
                     } else {
-                        val ok = runCatching { node.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
+                        val ok = FatalErrors.runCatchingNonFatal { node.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
                         if (ok) {
                             return AccessibilityActionResult(true, "Tapped \"$target\" in $pkg.", "ACTION_CLICK accepted by node")
                         }
@@ -381,7 +382,7 @@ class AccessibilityController(
                 if (node == null) {
                     lastError = "No editable field found${if (target != null) " for \"$target\"" else ""}."
                 } else {
-                    val ok = runCatching {
+                    val ok = FatalErrors.runCatchingNonFatal {
                         node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
                         val args = Bundle().apply {
                             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
@@ -424,7 +425,7 @@ class AccessibilityController(
         val pkg = root.packageName?.toString()
         val scrollable = findScrollable(root) ?: root
         val action = if (backward) AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD else AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
-        val ok = runCatching { scrollable.performAction(action) }.getOrDefault(false)
+        val ok = FatalErrors.runCatchingNonFatal { scrollable.performAction(action) }.getOrDefault(false)
         return if (ok) {
             AccessibilityActionResult(true, "Scrolled ${if (backward) "up" else "down"} in $pkg.", "Scroll action accepted")
         } else {
@@ -477,7 +478,7 @@ class AccessibilityController(
             val id = node.viewIdResourceName?.lowercase().orEmpty()
             val desc = node.contentDescription?.toString()?.lowercase().orEmpty()
             val text = node.text?.toString()?.lowercase().orEmpty()
-            val hint = runCatching { node.hintText?.toString()?.lowercase().orEmpty() }.getOrDefault("")
+            val hint = FatalErrors.runCatchingNonFatal { node.hintText?.toString()?.lowercase().orEmpty() }.getOrDefault("")
             id.endsWith("menuitem_search") || id.endsWith("search_bar") || id.endsWith("search_btn") ||
                 id.endsWith("search_src_text") || id.endsWith(":id/search") ||
                 desc == "search" || desc.contains("meta ai or search") || desc.contains("search chats") ||
@@ -487,7 +488,7 @@ class AccessibilityController(
             return AccessibilityActionResult(false, "Could not locate a Search control in $pkg.")
         }
         val clickable = findClickable(candidate) ?: candidate
-        val ok = runCatching { clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
+        val ok = FatalErrors.runCatchingNonFatal { clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
         return if (ok) {
             AccessibilityActionResult(true, "Opened Search in $pkg.", "Semantic search control clicked")
         } else {
@@ -505,29 +506,27 @@ class AccessibilityController(
             serviceConnected = _isConnected.value,
             timeoutMs = 1_500L
         )
-        if (root == null) return emptyList()
-        val qNorm = query.trim().lowercase()
-        if (qNorm.isEmpty()) return emptyList()
-        val matches = LinkedHashSet<String>()
+        if (root == null || query.isBlank()) return emptyList()
+        val hintedTitles = ArrayList<String>()
+        val fallbackTitles = ArrayList<String>()
         fun visit(node: AccessibilityNodeInfo) {
-            if (matches.size >= 8) return
             if (!node.isEditable) {
                 val text = node.text?.toString()?.trim().orEmpty()
                 val id = node.viewIdResourceName?.lowercase().orEmpty()
-                val isTitleLike = id.contains("contact_name") || id.contains("row_name") ||
-                    id.contains("title") || id.contains("name") || (text.length in 2..60)
-                if (isTitleLike && text.isNotEmpty() &&
-                    !text.equals(qNorm, ignoreCase = false) &&
-                    !text.lowercase().contains("ask meta ai") &&
-                    !text.lowercase().startsWith("search") &&
-                    text.lowercase().contains(qNorm)
+                // Never treat the search field/bar itself as a chat row result.
+                val isSearchControl = id.contains("search_src_text") || id.contains("search_bar") ||
+                    id.contains("search_field") || id.contains("search_view")
+                val titleHint = id.contains("contact_name") || id.contains("row_name") ||
+                    id.contains("conversation") || id.contains("chat_title") ||
+                    (id.contains("title") && !id.contains("toolbar")) ||
+                    (id.contains("name") && !id.contains("status"))
+                if (!isSearchControl &&
+                    text.isNotEmpty() &&
+                    ChatTitleMatcher.isLikelyChatTitle(text, query, titleHint) &&
+                    ChatTitleMatcher.matches(query, text)
                 ) {
-                    // Exclude message preview lines that are very long.
-                    if (text.length <= 60 && !text.contains('\n')) {
-                        matches += text
-                    }
-                } else if (text.equals(qNorm, ignoreCase = true) && !id.contains("search")) {
-                    matches += text
+                    val bucket = if (titleHint) hintedTitles else fallbackTitles
+                    if (bucket.size < 8) bucket += text
                 }
             }
             for (i in 0 until node.childCount) {
@@ -535,8 +534,10 @@ class AccessibilityController(
                 visit(child)
             }
         }
-        runCatching { visit(root) }
-        return matches.toList()
+        FatalErrors.runCatchingNonFatal { visit(root) }
+        // Preserve duplicate rows: two chats with the same visible name are ambiguous and must
+        // stop the workflow rather than silently choosing the first one.
+        return if (hintedTitles.isNotEmpty()) hintedTitles else fallbackTitles
     }
 
     /** Types into a messaging input field (matching WhatsApp entry/Message hint when available). */
@@ -553,7 +554,7 @@ class AccessibilityController(
         val preferred = findFirstMatching(root) { node ->
             if (!node.isEditable) return@findFirstMatching false
             val id = node.viewIdResourceName?.lowercase().orEmpty()
-            val hint = runCatching { node.hintText?.toString()?.lowercase().orEmpty() }.getOrDefault("")
+            val hint = FatalErrors.runCatchingNonFatal { node.hintText?.toString()?.lowercase().orEmpty() }.getOrDefault("")
             id.endsWith("entry") || hint.contains("message") || hint.contains("type a")
         } ?: findFirstEditable(root)
         if (preferred == null) {
@@ -589,7 +590,7 @@ class AccessibilityController(
             return AccessibilityActionResult(false, "Could not find Send button in $pkg.")
         }
         val clickable = findClickable(sendNode) ?: sendNode
-        val ok = runCatching { clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
+        val ok = FatalErrors.runCatchingNonFatal { clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
         return if (ok) {
             AccessibilityActionResult(true, "Tapped Send in $pkg.", "ACTION_CLICK accepted by Send button")
         } else {
@@ -597,8 +598,40 @@ class AccessibilityController(
         }
     }
 
-    /** Independently checks that the message input cleared AND [expectedText] appears in chat history. */
-    suspend fun verifyOutgoingMessage(expectedText: String, timeoutMs: Long = 2_500L): Boolean {
+    /** Counts currently visible non-editable text nodes matching [expectedText]. */
+    suspend fun countVisibleMessageOccurrences(expectedText: String): Int {
+        if (expectedText.isBlank()) return 0
+        val root = activeRoot() ?: return 0
+        return OutgoingMessageVerifier.countVisibleMatches(collectVisibleTexts(root), expectedText)
+    }
+
+    private fun collectVisibleTexts(root: AccessibilityNodeInfo): List<String> {
+        val texts = ArrayList<String>()
+        fun visit(node: AccessibilityNodeInfo) {
+            if (texts.size >= 600) return
+            if (!node.isEditable) {
+                val value = node.text?.toString()?.trim().orEmpty()
+                if (value.isNotEmpty()) texts += value
+            }
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                visit(child)
+            }
+        }
+        visit(root)
+        return texts
+    }
+
+    /**
+     * Independently verifies that the composer is empty AND one additional exact/near-exact
+     * copy of [expectedText] became visible in chat history compared with [baselineCount]
+     * captured before tapping Send. This prevents an older identical message from passing.
+     */
+    suspend fun verifyOutgoingMessage(
+        expectedText: String,
+        timeoutMs: Long = 2_500L,
+        baselineCount: Int = 0
+    ): Boolean {
         val target = expectedText.trim()
         if (target.isEmpty()) return false
         val deadline = SystemClock.uptimeMillis() + timeoutMs
@@ -608,15 +641,19 @@ class AccessibilityController(
                 val inputNode = findFirstMatching(root) { node ->
                     node.isEditable && (
                         node.viewIdResourceName?.lowercase()?.endsWith("entry") == true ||
-                            runCatching { node.hintText?.toString()?.lowercase()?.contains("message") == true }.getOrDefault(false)
+                            FatalErrors.runCatchingNonFatal { node.hintText?.toString()?.lowercase()?.contains("message") == true }.getOrDefault(false)
                         )
                 }
-                val inputText = inputNode?.text?.toString()?.trim().orEmpty()
-                val inputCleared = inputNode == null || inputText.isEmpty() || !inputText.equals(target, ignoreCase = true)
-                val visibleInHistory = findFirstMatching(root) { node ->
-                    !node.isEditable && node.text?.toString()?.contains(target, ignoreCase = true) == true
-                } != null
-                if (inputCleared && visibleInHistory) return true
+                val inputText = inputNode?.text?.toString().orEmpty()
+                val inputCleared = OutgoingMessageVerifier.inputFieldCleared(inputText)
+                val visible = collectVisibleTexts(root)
+                if (OutgoingMessageVerifier.verifyWithBaseline(
+                        inputCleared = inputCleared,
+                        expectedText = target,
+                        baselineCount = baselineCount,
+                        visibleTextsAfter = visible
+                    )
+                ) return true
             }
             if (SystemClock.uptimeMillis() >= deadline) return false
             delay(200L)
@@ -627,7 +664,7 @@ class AccessibilityController(
         root: AccessibilityNodeInfo,
         predicate: (AccessibilityNodeInfo) -> Boolean
     ): AccessibilityNodeInfo? {
-        if (runCatching { predicate(root) }.getOrDefault(false)) return root
+        if (FatalErrors.runCatchingNonFatal { predicate(root) }.getOrDefault(false)) return root
         for (i in 0 until root.childCount) {
             val child = root.getChild(i) ?: continue
             findFirstMatching(child, predicate)?.let { return it }
@@ -637,10 +674,10 @@ class AccessibilityController(
 
     /** Perform a tap on a node. Caller must have already obtained approval. */
     fun tapNode(node: AccessibilityNodeInfo): Boolean =
-        runCatching { node.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
+        FatalErrors.runCatchingNonFatal { node.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
 
     fun typeTextNode(node: AccessibilityNodeInfo, text: String): Boolean =
-        runCatching {
+        FatalErrors.runCatchingNonFatal {
             node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             val args = Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
@@ -649,11 +686,11 @@ class AccessibilityController(
         }.getOrDefault(false)
 
     fun scrollNode(node: AccessibilityNodeInfo, backward: Boolean): Boolean =
-        runCatching {
+        FatalErrors.runCatchingNonFatal {
             node.performAction(if (backward) AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD else AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
         }.getOrDefault(false)
 
-    fun readNode(node: AccessibilityNodeInfo): String = runCatching {
+    fun readNode(node: AccessibilityNodeInfo): String = FatalErrors.runCatchingNonFatal {
         val sb = StringBuilder()
         collectText(node, sb)
         sb.toString().trim()

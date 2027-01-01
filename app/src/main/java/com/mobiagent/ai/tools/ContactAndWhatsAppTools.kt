@@ -1,5 +1,6 @@
 package com.mobiagent.ai.tools
 
+import com.mobiagent.ai.util.FatalErrors
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -115,7 +116,7 @@ class WhatsAppPrepareMessageTool(
     )
 
     private suspend fun allowlist(): Set<String> =
-        runCatching { prefsStore.prefs.first().allowedPackages }.getOrDefault(emptySet())
+        FatalErrors.runCatchingNonFatal { prefsStore.prefs.first().allowedPackages }.getOrDefault(emptySet())
 
     private fun installedWhatsAppPackage(preferred: String): String? {
         val pm = context.packageManager
@@ -135,7 +136,7 @@ class WhatsAppPrepareMessageTool(
         if (MemoryPolicy.isSecretLike(text)) return "Passwords, OTPs and secret-like values cannot be sent automatically."
         val pkg = installedWhatsAppPackage(arguments.optString("package").trim())
             ?: return "WhatsApp (or WhatsApp Business) is not installed on this device."
-        val allowed = runCatching { kotlinx.coroutines.runBlocking { allowlist() } }.getOrDefault(emptySet())
+        val allowed = FatalErrors.runCatchingNonFatal { kotlinx.coroutines.runBlocking { allowlist() } }.getOrDefault(emptySet())
         if (pkg !in allowed) {
             return "WhatsApp ($pkg) is installed, but not enabled in MobiAgent's App Allowlist. Open the Apps tab and allow it first."
         }
@@ -149,8 +150,8 @@ class WhatsAppPrepareMessageTool(
         val pkg = installedWhatsAppPackage(arguments.optString("package").trim())
             ?: return ToolResult(false, "WhatsApp is not installed.", errorCode = ToolErrorCode.APP_NOT_INSTALLED)
 
-        // Check duplicate-send protection early.
-        if (duplicateGuard.checkAndRecord(name, text)) {
+        // Check duplicate-send protection early, but only record after an actual Send tap.
+        if (duplicateGuard.isDuplicate(name, text)) {
             return ToolResult(
                 success = false,
                 message = "This exact message to \"$name\" was already attempted recently. Check WhatsApp before retrying.",
@@ -165,7 +166,7 @@ class WhatsAppPrepareMessageTool(
             if (contactLookup.hasPermission()) {
                 when (val lookup = contactLookup.searchByName(name)) {
                     is ContactLookupResult.SingleMatch -> {
-                        val phone = lookup.contact.normalizedPhone.trimStart('+')
+                        val phone = lookup.contact.normalizedPhone.filter { it.isDigit() }
                         val uri = Uri.parse("https://wa.me/$phone?text=" + URLEncoder.encode(text, "UTF-8"))
                         val intent = Intent(Intent.ACTION_VIEW, uri).apply {
                             setPackage(pkg)
@@ -177,10 +178,17 @@ class WhatsAppPrepareMessageTool(
                         context.startActivity(intent)
                         val connected = accessibilityController.isServiceConnected()
                         if (!connected) {
+                            // A draft opened, but MobiAgent did not send and cannot verify delivery.
+                            // Never report success for an unverified, unsent draft.
                             return ToolResult(
-                                success = true,
-                                message = "Opened WhatsApp draft for ${lookup.contact.displayName} (${lookup.contact.normalizedPhone}). Review and tap Send inside WhatsApp. Delivery status: NOT CONFIRMED (enable Accessibility to verify).",
-                                evidence = "wa.me handoff opened for Contacts match; Accessibility not connected"
+                                success = false,
+                                message = "Opened a WhatsApp draft for ${lookup.contact.displayName} (${lookup.contact.normalizedPhone}), but MobiAgent did NOT send it because Accessibility is not connected. Review and tap Send manually inside WhatsApp; delivery is NOT confirmed.",
+                                evidence = "wa.me draft opened for Contacts match; no Send action performed; Accessibility not connected",
+                                errorCode = ToolErrorCode.PERMISSION_REQUIRED,
+                                data = JSONObject()
+                                    .put("recipient", lookup.contact.displayName)
+                                    .put("phone", lookup.contact.normalizedPhone)
+                                    .put("deliveryStatus", "NOT_SENT_AWAITING_MANUAL_SEND")
                             )
                         }
                         val appeared = accessibilityController.awaitForegroundPackage(setOf(pkg))
@@ -192,7 +200,21 @@ class WhatsAppPrepareMessageTool(
                             )
                         }
                         delay(500L)
-                        return attemptSendAndVerify(lookup.contact.displayName, text)
+                        // Re-enter the exact approved payload in case the wa.me intent was
+                        // truncated or WhatsApp ignored prefilled text.
+                        val inputResult = accessibilityController.typeIntoMessageInput(text)
+                        if (!inputResult.success) {
+                            return ToolResult(
+                                success = false,
+                                message = "Opened chat with ${lookup.contact.displayName}, but could not enter the approved message (${inputResult.message}). Nothing was sent.",
+                                errorCode = ToolErrorCode.PLATFORM_UNSUPPORTED
+                            )
+                        }
+                        return attemptSendAndVerify(
+                            recipientLabel = lookup.contact.displayName,
+                            guardRecipient = lookup.contact.normalizedPhone,
+                            text = text
+                        )
                     }
                     is ContactLookupResult.MultipleMatches -> {
                         val options = lookup.candidates.joinToString(", ") { "${it.displayName} (${it.normalizedPhone})" }
@@ -277,7 +299,11 @@ class WhatsAppPrepareMessageTool(
                             errorCode = ToolErrorCode.PLATFORM_UNSUPPORTED
                         )
                     }
-                    attemptSendAndVerify(chosen, text)
+                    attemptSendAndVerify(
+                        recipientLabel = chosen,
+                        guardRecipient = chosen,
+                        text = text
+                    )
                 }
             }
         } catch (e: CancellationException) {
@@ -291,7 +317,23 @@ class WhatsAppPrepareMessageTool(
         }
     }
 
-    private suspend fun attemptSendAndVerify(recipientLabel: String, text: String): ToolResult {
+    private suspend fun attemptSendAndVerify(
+        recipientLabel: String,
+        guardRecipient: String,
+        text: String
+    ): ToolResult {
+        // Second check by the resolved recipient catches the same phone/chat under a different
+        // spelling before any Send tap is attempted.
+        if (duplicateGuard.isDuplicate(guardRecipient, text)) {
+            return ToolResult(
+                success = false,
+                message = "This exact message to \"$recipientLabel\" was already attempted recently. Nothing was sent again; check WhatsApp before retrying.",
+                evidence = "Duplicate send blocked by persistent send guard",
+                errorCode = ToolErrorCode.OUTCOME_UNKNOWN,
+                outcomeUnknown = true
+            )
+        }
+        val baselineCount = accessibilityController.countVisibleMessageOccurrences(text)
         val sent = accessibilityController.tapSendButton()
         if (!sent.success) {
             return ToolResult(
@@ -300,12 +342,17 @@ class WhatsAppPrepareMessageTool(
                 errorCode = ToolErrorCode.PLATFORM_UNSUPPORTED
             )
         }
-        val verified = accessibilityController.verifyOutgoingMessage(text)
+        // ACTION_CLICK was accepted by Send; record the attempt now, never before this point.
+        duplicateGuard.recordAttempt(guardRecipient, text)
+        val verified = accessibilityController.verifyOutgoingMessage(
+            expectedText = text,
+            baselineCount = baselineCount
+        )
         return if (verified) {
             ToolResult(
                 success = true,
                 message = "Sent message to \"$recipientLabel\" in WhatsApp.",
-                evidence = "Message input cleared and text observed in active WhatsApp chat"
+                evidence = "Message composer cleared and a new matching message appeared in chat history"
             )
         } else {
             ToolResult(

@@ -6,10 +6,12 @@ import android.content.pm.PackageManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import androidx.core.content.ContextCompat
+import com.mobiagent.ai.util.FatalErrors
 import com.mobiagent.ai.voice.VoiceDiagnostics
 import java.util.concurrent.atomic.AtomicLong
 
@@ -17,7 +19,10 @@ import java.util.concurrent.atomic.AtomicLong
  * Fallback wake-word engine using the platform SpeechRecognizer when the local Vosk model
  * has not been provisioned. It is a real recognizer loop, not a placeholder, but unlike Vosk
  * it may depend on the device's speech service and network availability.
- * Listens continuously for "hey mobi" and triggers onWake when detected.
+ *
+ * A matching partial result is held until the final transcript arrives (or a short bounded
+ * timeout/terminal error), so an inline command is preserved and the mic is not stopped while
+ * the owner is still speaking. Only lengths and fixed wake labels are written to diagnostics.
  */
 class SpeechRecognizerWakeWordEngine(
     private val context: Context,
@@ -38,6 +43,7 @@ class SpeechRecognizerWakeWordEngine(
     private var onReadyCallback: (() -> Unit)? = null
     private val readyDelivered = java.util.concurrent.atomic.AtomicBoolean(false)
     private var restartJob: Runnable? = null
+    private var pendingFinalizeJob: Runnable? = null
     private var consecutiveErrors = 0
     private var listeningNow = false
     private val engineGeneration = AtomicLong(0L)
@@ -62,6 +68,7 @@ class SpeechRecognizerWakeWordEngine(
         engineGeneration.incrementAndGet()
         consecutiveErrors = 0
         listeningNow = false
+        lastWakeWasFinal = false
         onWakeCallback = onWake
         onErrorCallback = onError
         onReadyCallback = onReady
@@ -73,17 +80,24 @@ class SpeechRecognizerWakeWordEngine(
         running = false
         engineGeneration.incrementAndGet()
         listeningNow = false
+        cancelPendingFinalize()
         restartJob?.let { mainHandler.removeCallbacks(it) }
         restartJob = null
         onWakeCallback = null
         onErrorCallback = null
         onReadyCallback = null
+        val toDestroy = recognizer
+        recognizer = null
         mainHandler.post {
-            runCatching { recognizer?.stopListening() }
-            runCatching { recognizer?.cancel() }
-            runCatching { recognizer?.destroy() }
-            recognizer = null
+            FatalErrors.runCatchingNonFatal { toDestroy?.stopListening() }
+            FatalErrors.runCatchingNonFatal { toDestroy?.cancel() }
+            FatalErrors.runCatchingNonFatal { toDestroy?.destroy() }
         }
+    }
+
+    private fun cancelPendingFinalize() {
+        pendingFinalizeJob?.let { mainHandler.removeCallbacks(it) }
+        pendingFinalizeJob = null
     }
 
     private fun scheduleRestart(delayMs: Long, generation: Long) {
@@ -96,6 +110,34 @@ class SpeechRecognizerWakeWordEngine(
         mainHandler.postDelayed(job, delayMs)
     }
 
+    private fun schedulePendingFinalize(generation: Long, gate: WakeMatchGate) {
+        cancelPendingFinalize()
+        val job = Runnable {
+            pendingFinalizeJob = null
+            if (!running || engineGeneration.get() != generation) return@Runnable
+            val decision = gate.takePending() ?: return@Runnable
+            deliverWake(decision, generation, "partial-timeout")
+        }
+        pendingFinalizeJob = job
+        mainHandler.postDelayed(job, PARTIAL_FINALIZE_DELAY_MS)
+    }
+
+    private fun deliverWake(decision: WakeMatchGate.WakeDecision, generation: Long, trigger: String) {
+        if (!running || engineGeneration.get() != generation) return
+        val transcript = decision.transcript.orEmpty()
+        lastWakeWasFinal = decision.isFinal
+        running = false
+        listeningNow = false
+        cancelPendingFinalize()
+        VoiceDiagnostics.setWakeDetected(decision.isFinal)
+        VoiceDiagnostics.record(
+            "Wake",
+            "MATCHED (platform $trigger, final=${decision.isFinal}, len=${transcript.length})"
+        )
+        FatalErrors.runCatchingNonFatal { recognizer?.stopListening() }
+        FatalErrors.runCatchingNonFatal { onWakeCallback?.invoke(transcript) }
+    }
+
     private fun startListening() {
         if (!running) return
         val generation = engineGeneration.get()
@@ -103,16 +145,17 @@ class SpeechRecognizerWakeWordEngine(
             if (!running || engineGeneration.get() != generation) return@post
             if (listeningNow) return@post
             try {
-                if (recognizer == null) {
-                    recognizer = SpeechRecognizer.createSpeechRecognizer(context)
+                val rec = recognizer ?: SpeechRecognizer.createSpeechRecognizer(context).also {
+                    recognizer = it
                 }
+                val gate = WakeMatchGate(wakePhrase, PARTIAL_FINALIZE_DELAY_MS)
                 val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                     putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
                 }
-                recognizer?.setRecognitionListener(object : RecognitionListener {
+                rec.setRecognitionListener(object : RecognitionListener {
                     private fun stale(): Boolean = !running || engineGeneration.get() != generation
 
                     override fun onReadyForSpeech(params: Bundle?) {
@@ -123,19 +166,23 @@ class SpeechRecognizerWakeWordEngine(
                         VoiceDiagnostics.record("PlatformWake", "onReadyForSpeech lang=$languageTag")
                         // Only report ready once the platform recognizer actually owns the mic.
                         if (readyDelivered.compareAndSet(false, true)) {
-                            onReadyCallback?.let { runCatching { it() } }
+                            FatalErrors.runCatchingNonFatal { onReadyCallback?.invoke() }
                         }
                     }
+
                     override fun onBeginningOfSpeech() {
                         if (!stale()) VoiceDiagnostics.record("PlatformWake", "onBeginningOfSpeech")
                     }
+
                     override fun onRmsChanged(rmsdB: Float) {
                         if (!stale() && rmsdB > 0f) {
                             val norm = (rmsdB / 10f).coerceIn(0f, 1f)
                             VoiceDiagnostics.recordAudioFrame(norm, norm > 0.05f)
                         }
                     }
+
                     override fun onBufferReceived(buffer: ByteArray?) {}
+
                     override fun onEndOfSpeech() {
                         if (!stale()) VoiceDiagnostics.record("PlatformWake", "onEndOfSpeech")
                     }
@@ -143,6 +190,15 @@ class SpeechRecognizerWakeWordEngine(
                     override fun onError(error: Int) {
                         if (stale()) return
                         listeningNow = false
+                        cancelPendingFinalize()
+                        if (shouldDeliverPendingOnError(error)) {
+                            val pending = gate.takePending()
+                            if (pending != null) {
+                                deliverWake(pending, generation, "error-fallback")
+                                return
+                            }
+                        }
+                        gate.clear()
                         consecutiveErrors++
                         VoiceDiagnostics.record("PlatformWake", "onError code=$error count=$consecutiveErrors", isError = true)
                         if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
@@ -177,18 +233,15 @@ class SpeechRecognizerWakeWordEngine(
                         if (stale()) return
                         listeningNow = false
                         consecutiveErrors = 0
+                        cancelPendingFinalize()
                         val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                            ?.firstOrNull().orEmpty()
+                            ?.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
                         if (text.isNotBlank()) {
-                            VoiceDiagnostics.setLastWakeTranscript(text)
-                            VoiceDiagnostics.record("PlatformWake", "final: \"$text\"")
+                            VoiceDiagnostics.record("PlatformWake", "final len=${text.length}")
                         }
-                        if (WakeWordMatcher.matches(text, wakePhrase)) {
-                            lastWakeWasFinal = true
-                            running = false
-                            VoiceDiagnostics.record("Wake", "MATCHED (platform final): \"$text\"")
-                            runCatching { recognizer?.stopListening() }
-                            onWakeCallback?.invoke(text)
+                        val decision = gate.onFinal(text, SystemClock.uptimeMillis())
+                        if (decision.deliver) {
+                            deliverWake(decision, generation, "final")
                             return
                         }
                         if (running) scheduleRestart(300, generation)
@@ -197,31 +250,38 @@ class SpeechRecognizerWakeWordEngine(
                     override fun onPartialResults(partialResults: Bundle?) {
                         if (stale()) return
                         val text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                            ?.firstOrNull().orEmpty()
-                        if (text.isNotBlank()) {
-                            VoiceDiagnostics.setLastWakeTranscript(text)
-                        }
-                        if (WakeWordMatcher.matches(text, wakePhrase)) {
-                            lastWakeWasFinal = false
-                            running = false
-                            VoiceDiagnostics.record("Wake", "MATCHED (platform partial): \"$text\"")
-                            runCatching { recognizer?.stopListening() }
-                            onWakeCallback?.invoke(text)
+                            ?.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+                        if (text.isBlank()) return
+                        val changed = gate.onPartial(text, SystemClock.uptimeMillis())
+                        if (gate.hasPending) {
+                            if (changed || pendingFinalizeJob == null) {
+                                VoiceDiagnostics.record("PlatformWake", "partial wake candidate len=${text.length}")
+                                schedulePendingFinalize(generation, gate)
+                            }
                         }
                     }
 
                     override fun onEvent(eventType: Int, params: Bundle?) {}
                 })
                 listeningNow = true
-                recognizer?.startListening(intent)
+                rec.startListening(intent)
             } catch (e: Exception) {
                 listeningNow = false
+                VoiceDiagnostics.record("PlatformWake", "start failed (${e.javaClass.simpleName})", isError = true)
                 scheduleRestart(1000, generation)
             }
         }
     }
 
+    private fun shouldDeliverPendingOnError(error: Int): Boolean = when (error) {
+        SpeechRecognizer.ERROR_NO_MATCH,
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
+        SpeechRecognizer.ERROR_AUDIO -> true
+        else -> false
+    }
+
     companion object {
         private const val MAX_CONSECUTIVE_ERRORS = 5
+        internal const val PARTIAL_FINALIZE_DELAY_MS = 1_000L
     }
 }

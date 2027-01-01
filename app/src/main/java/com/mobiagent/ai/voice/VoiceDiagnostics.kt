@@ -38,7 +38,7 @@ data class VoiceDiagnosticSnapshot(
         appendLine("Engine: $engineMode | Model: $modelStatus")
         appendLine("AudioSource: $audioSource | Rate: ${if (sampleRate > 0) "${sampleRate}Hz" else "n/a"}")
         appendLine("Frames: $framesRead total, $nonZeroFrames non-zero | RMS: ${"%.3f".format(Locale.US, lastRms)}")
-        if (lastWakeTranscript.isNotBlank()) appendLine("Last wake heard: $lastWakeTranscript")
+        if (lastWakeTranscript.isNotBlank()) appendLine("Last wake event: $lastWakeTranscript")
         if (lastError.isNotBlank()) appendLine("Last error: $lastError")
         if (events.isNotEmpty()) {
             appendLine("--- Recent voice events ---")
@@ -98,11 +98,14 @@ object VoiceDiagnostics {
         }
     }
 
-    fun setLastWakeTranscript(text: String) {
-        val clean = text.trim().take(80)
-        if (clean.isNotEmpty()) {
-            _snapshot.update { it.copy(lastWakeTranscript = clean) }
-        }
+    /**
+     * Stores only a fixed wake-event label. Ambient speech and the rest of the utterance are
+     * deliberately never stored or logged; the wake phrase being recognized is already public
+     * to the owner and the assistant UI.
+     */
+    fun setWakeDetected(isFinal: Boolean) {
+        val label = if (isFinal) "wake phrase matched (final)" else "wake phrase matched (pending confirmation)"
+        _snapshot.update { it.copy(lastWakeTranscript = label) }
     }
 
     fun clearError() {

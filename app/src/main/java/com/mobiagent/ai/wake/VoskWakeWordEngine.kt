@@ -5,27 +5,34 @@ import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
+import com.mobiagent.ai.util.FatalErrors
 import com.mobiagent.ai.voice.AudioPcmMetrics
 import com.mobiagent.ai.voice.VoiceDiagnostics
 import org.json.JSONObject
 import org.vosk.Model
 import org.vosk.Recognizer
 import java.io.File
+import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Offline local wake-word engine backed by Vosk and the openly licensed
  * vosk-model-small-en-us-0.15 model (Apache 2.0).
  *
- * Key reliability guarantees:
- * - Catches Throwable (including native JNA Errors / UnsatisfiedLinkError / OutOfMemoryError)
- *   so failures never hang silently on INITIALIZING.
+ * Reliability guarantees:
+ * - Non-fatal failures (native/JNA linkage, model load, AudioRecord errors) are surfaced clearly;
+ *   fatal JVM errors (OutOfMemoryError, ThreadDeath, other VirtualMachineErrors) are rethrown.
  * - Measures live PCM-16 amplitude and detects dead/all-zero AudioRecord streams (common with
  *   VOICE_RECOGNITION on some Android 12 OEM builds or when the mic privacy toggle is off).
- *   Automatically falls back from VOICE_RECOGNITION -> MIC if silence persists.
- * - Calls onReady() only after the first real audio buffer is read from the microphone.
- * - Single-release guard prevents double-release races between stop() and the worker thread.
+ *   Falls back from VOICE_RECOGNITION -> MIC when silence persists.
+ * - Calls onReady() only after real non-zero microphone audio is read.
+ * - Holds a partial wake match until a finalized transcript or bounded inactivity timeout so a
+ *   handoff does not cut off the first spoken words.
+ * - Diagnostics store/log only lengths and fixed wake labels, never ambient transcripts.
+ * - Per-recorder single-release guard prevents double-release races across stop() and fallback.
  */
 class VoskWakeWordEngine(
     private val context: Context,
@@ -35,10 +42,12 @@ class VoskWakeWordEngine(
 
     private val running = AtomicBoolean(false)
     private val wakeDelivered = AtomicBoolean(false)
-    private val recorderReleased = AtomicBoolean(false)
+    private val releaseLock = Any()
+    private val releasedRecorders: MutableSet<AudioRecord> =
+        Collections.newSetFromMap(IdentityHashMap<AudioRecord, Boolean>())
     @Volatile override var lastWakeWasFinal: Boolean = false
         private set
-    private var thread: Thread? = null
+    @Volatile private var thread: Thread? = null
     @Volatile private var recorder: AudioRecord? = null
     private val sampleRate = 16000
 
@@ -46,16 +55,22 @@ class VoskWakeWordEngine(
 
     private fun releaseRecorderOnce(record: AudioRecord?) {
         if (record == null) return
-        if (recorderReleased.compareAndSet(false, true)) {
-            runCatching { record.stop() }
-            runCatching { record.release() }
-        }
+        val firstRelease = synchronized(releaseLock) { releasedRecorders.add(record) }
+        if (!firstRelease) return
+        FatalErrors.runCatchingNonFatal { record.stop() }
+        FatalErrors.runCatchingNonFatal { record.release() }
     }
 
     private fun openAudioRecord(source: Int, minBuffer: Int): AudioRecord? {
         val label = sourceName(source)
+        if (ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            VoiceDiagnostics.record("AudioRecord", "RECORD_AUDIO not granted; cannot initialize source=$label", isError = true)
+            return null
+        }
         VoiceDiagnostics.record("AudioRecord", "initializing source=$label rate=${sampleRate}Hz minBuf=$minBuffer")
-        val candidate = runCatching {
+        val candidate = FatalErrors.runCatchingNonFatal {
             AudioRecord(
                 source,
                 sampleRate,
@@ -68,10 +83,10 @@ class VoskWakeWordEngine(
         }.getOrNull()
         if (candidate == null || candidate.state != AudioRecord.STATE_INITIALIZED) {
             VoiceDiagnostics.record("AudioRecord", "not initialized source=$label state=${candidate?.state}", isError = true)
-            runCatching { candidate?.release() }
+            releaseRecorderOnce(candidate)
             return null
         }
-        val started = runCatching {
+        val started = FatalErrors.runCatchingNonFatal {
             candidate.startRecording()
             candidate.recordingState == AudioRecord.RECORDSTATE_RECORDING
         }.onFailure { err ->
@@ -79,8 +94,7 @@ class VoskWakeWordEngine(
         }.getOrDefault(false)
         if (!started) {
             VoiceDiagnostics.record("AudioRecord", "did not enter RECORDING state source=$label state=${candidate.recordingState}", isError = true)
-            runCatching { candidate.stop() }
-            runCatching { candidate.release() }
+            releaseRecorderOnce(candidate)
             return null
         }
         VoiceDiagnostics.record("AudioRecord", "started source=$label")
@@ -103,7 +117,8 @@ class VoskWakeWordEngine(
         }
         running.set(true)
         wakeDelivered.set(false)
-        recorderReleased.set(false)
+        lastWakeWasFinal = false
+        synchronized(releaseLock) { releasedRecorders.clear() }
         thread = Thread {
             var model: Model? = null
             var recognizer: Recognizer? = null
@@ -112,9 +127,11 @@ class VoskWakeWordEngine(
             try {
                 VoiceDiagnostics.record("Vosk", "loading model from ${modelDir.name}")
                 val loadStart = System.currentTimeMillis()
-                model = Model(modelDir.absolutePath)
-                recognizer = Recognizer(model, sampleRate.toFloat())
-                runCatching { recognizer.setWords(false) }
+                val loadedModel = Model(modelDir.absolutePath)
+                model = loadedModel
+                val rec = Recognizer(loadedModel, sampleRate.toFloat())
+                recognizer = rec
+                FatalErrors.runCatchingNonFatal { rec.setWords(false) }
                 VoiceDiagnostics.record("Vosk", "model loaded in ${System.currentTimeMillis() - loadStart}ms")
                 VoiceDiagnostics.setModelStatus("loaded")
 
@@ -146,10 +163,10 @@ class VoskWakeWordEngine(
                 VoiceDiagnostics.setEngine("vosk-local", sourceName(activeSource), sampleRate)
 
                 val buffer = ByteArray(maxOf(4096, minBuffer))
+                val wakeGate = WakeMatchGate(wakePhrase, PENDING_WAKE_TIMEOUT_MS)
                 var readyReported = false
                 var consecutiveZeroBuffers = 0
                 var lastPartialLogAt = 0L
-                var lastUiTranscript = ""
                 var readCount = 0L
 
                 while (running.get()) {
@@ -172,93 +189,110 @@ class VoskWakeWordEngine(
                     if (readCount == 1L) {
                         VoiceDiagnostics.record("AudioRecord", "first audio frame received bytes=$aligned maxAbs=${stats.maxAbs}")
                     }
-                    if (!readyReported) {
-                        readyReported = true
-                        VoiceDiagnostics.record("Wake", "vosk wake engine active source=${sourceName(activeSource)}")
-                        runCatching { onReady() }
-                    }
-                    if (readCount % 2L == 1L || nonZero) {
-                        VoiceDiagnostics.recordAudioFrame(stats.rmsNormalized, nonZero)
-                    }
-
-                    if (!nonZero) {
+                    if (nonZero) {
+                        consecutiveZeroBuffers = 0
+                        if (!readyReported) {
+                            readyReported = true
+                            VoiceDiagnostics.record("Wake", "vosk wake engine active source=${sourceName(activeSource)}")
+                            FatalErrors.runCatchingNonFatal { onReady() }
+                        }
+                    } else {
                         consecutiveZeroBuffers++
-                        if (consecutiveZeroBuffers >= ZERO_FRAMES_FALLBACK_THRESHOLD) {
-                            if (sourceIndex + 1 < sources.size) {
-                                VoiceDiagnostics.record(
-                                    "AudioRecord",
-                                    "source=${sourceName(activeSource)} delivered $consecutiveZeroBuffers zero buffers; switching to ${sourceName(sources[sourceIndex + 1])}",
-                                    isError = true
-                                )
-                                releaseRecorderOnce(record)
-                                record = null
-                                recorder = null
-                                recorderReleased.set(false)
-                                sourceIndex++
-                                activeSource = sources[sourceIndex]
-                                val fallbackRec = openAudioRecord(activeSource, minBuffer)
-                                if (fallbackRec == null) {
-                                    failure = "Microphone fallback (${sourceName(activeSource)}) failed to start"
-                                    return@Thread
-                                }
-                                if (!running.get()) {
-                                    releaseRecorderOnce(fallbackRec)
-                                    return@Thread
-                                }
-                                record = fallbackRec
-                                recorder = fallbackRec
-                                consecutiveZeroBuffers = 0
-                                VoiceDiagnostics.setEngine("vosk-local", sourceName(activeSource), sampleRate)
-                                continue
-                            } else if (consecutiveZeroBuffers >= ZERO_FRAMES_ERROR_THRESHOLD) {
-                                failure = "Microphone is delivering complete silence. Check Android 12 Mic Access toggle or close apps using the microphone."
+                    }
+                    // Record every frame (including silence) so the displayed frame counter and RMS are accurate.
+                    VoiceDiagnostics.recordAudioFrame(stats.rmsNormalized, nonZero)
+
+                    if (!nonZero && consecutiveZeroBuffers >= ZERO_FRAMES_FALLBACK_THRESHOLD) {
+                        if (sourceIndex + 1 < sources.size) {
+                            VoiceDiagnostics.record(
+                                "AudioRecord",
+                                "source=${sourceName(activeSource)} delivered $consecutiveZeroBuffers zero buffers; switching to ${sourceName(sources[sourceIndex + 1])}",
+                                isError = true
+                            )
+                            val oldRecorder = record
+                            releaseRecorderOnce(oldRecorder)
+                            if (recorder === oldRecorder) recorder = null
+                            record = null
+                            sourceIndex++
+                            activeSource = sources[sourceIndex]
+                            wakeGate.clear()
+                            val fallbackRec = openAudioRecord(activeSource, minBuffer)
+                            if (fallbackRec == null) {
+                                failure = "Microphone fallback (${sourceName(activeSource)}) failed to start"
                                 VoiceDiagnostics.record("AudioRecord", failure, isError = true)
                                 return@Thread
                             }
+                            if (!running.get()) {
+                                releaseRecorderOnce(fallbackRec)
+                                return@Thread
+                            }
+                            record = fallbackRec
+                            recorder = fallbackRec
+                            consecutiveZeroBuffers = 0
+                            VoiceDiagnostics.setEngine("vosk-local", sourceName(activeSource), sampleRate)
+                            continue
+                        } else if (consecutiveZeroBuffers >= ZERO_FRAMES_ERROR_THRESHOLD) {
+                            failure = "Microphone is delivering complete silence. Check Android 12 Mic Access toggle or close apps using the microphone."
+                            VoiceDiagnostics.record("AudioRecord", failure, isError = true)
+                            return@Thread
                         }
-                    } else {
-                        consecutiveZeroBuffers = 0
                     }
 
-                    val isFinal = recognizer.acceptWaveForm(buffer, aligned)
-                    val partialOrFinal = if (isFinal) {
-                        runCatching { JSONObject(recognizer.result).optString("text") }.getOrDefault("")
+                    val isFinal = rec.acceptWaveForm(buffer, aligned)
+                    val text = if (isFinal) {
+                        FatalErrors.runCatchingNonFatal {
+                            JSONObject(rec.result).optString("text")
+                        }.getOrDefault("")
                     } else {
-                        runCatching { JSONObject(recognizer.partialResult).optString("partial") }.getOrDefault("")
+                        FatalErrors.runCatchingNonFatal {
+                            JSONObject(rec.partialResult).optString("partial")
+                        }.getOrDefault("")
                     }
-                    if (partialOrFinal.isNotBlank()) {
-                        if (partialOrFinal != lastUiTranscript) {
-                            lastUiTranscript = partialOrFinal
-                            VoiceDiagnostics.setLastWakeTranscript(partialOrFinal)
+                    val nowMs = SystemClock.uptimeMillis()
+                    var decision: WakeMatchGate.WakeDecision? = null
+                    if (isFinal) {
+                        if (text.isNotBlank()) {
+                            VoiceDiagnostics.record("Vosk", "final len=${text.length}")
                         }
-                        val nowMs = System.currentTimeMillis()
-                        if (isFinal || nowMs - lastPartialLogAt >= 1_500L) {
+                        decision = wakeGate.onFinal(text, nowMs)
+                    } else {
+                        if (text.isNotBlank() && nowMs - lastPartialLogAt >= 1_500L) {
                             lastPartialLogAt = nowMs
-                            VoiceDiagnostics.record("Vosk", "${if (isFinal) "final" else "partial"} len=${partialOrFinal.length}: \"$partialOrFinal\"")
+                            VoiceDiagnostics.record("Vosk", "partial len=${text.length}")
                         }
+                        wakeGate.onPartial(text, nowMs)
+                        val timeoutDecision = wakeGate.onTimeout(nowMs)
+                        if (timeoutDecision.deliver) decision = timeoutDecision
                     }
-                    if (WakeWordMatcher.matches(partialOrFinal, wakePhrase)) {
+                    if (decision?.deliver == true) {
                         if (wakeDelivered.compareAndSet(false, true)) {
-                            lastWakeWasFinal = isFinal
-                            VoiceDiagnostics.record("Wake", "MATCHED (final=$isFinal): \"$partialOrFinal\"")
-                            runCatching { onWake(partialOrFinal) }
+                            val transcript = decision.transcript.orEmpty()
+                            lastWakeWasFinal = decision.isFinal
+                            VoiceDiagnostics.setWakeDetected(decision.isFinal)
+                            VoiceDiagnostics.record(
+                                "Wake",
+                                "MATCHED (final=${decision.isFinal}, len=${transcript.length})"
+                            )
+                            FatalErrors.runCatchingNonFatal { onWake(transcript) }
+                            break
                         }
                     }
                 }
             } catch (e: Throwable) {
-                // Catch Throwable so native JNA Errors (UnsatisfiedLinkError, OutOfMemoryError, etc.)
-                // are surfaced instead of dying silently on the daemon thread.
-                VoiceDiagnostics.record("Vosk", "fatal error: ${e.javaClass.simpleName}: ${e.message}", isError = true)
+                FatalErrors.rethrowIfFatal(e)
+                VoiceDiagnostics.record("Vosk", "error: ${e.javaClass.simpleName}: ${e.message}", isError = true)
                 VoiceDiagnostics.setModelStatus("error:${e.javaClass.simpleName}")
-                failure = "Wake-word model failed to load (${e.javaClass.simpleName})."
+                failure = "Wake-word engine failed (${e.javaClass.simpleName})."
             } finally {
                 val wasRunning = running.getAndSet(false)
                 releaseRecorderOnce(record)
-                recorder = null
-                runCatching { recognizer?.close() }
-                runCatching { model?.close() }
-                if (wasRunning && failure != null) {
-                    runCatching { onError(failure) }
+                if (recorder === record) recorder = null
+                FatalErrors.runCatchingNonFatal { recognizer?.close() }
+                FatalErrors.runCatchingNonFatal { model?.close() }
+                if (wasRunning) {
+                    failure?.let { message ->
+                        FatalErrors.runCatchingNonFatal { onError(message) }
+                    }
                 }
             }
         }.apply {
@@ -271,24 +305,36 @@ class VoskWakeWordEngine(
     override fun stop() {
         running.set(false)
         val activeRecorder = recorder
-        runCatching { activeRecorder?.stop() }
+        if (activeRecorder != null) {
+            // Stop the recorder before joining so a blocked read() returns immediately.
+            FatalErrors.runCatchingNonFatal { activeRecorder.stop() }
+        }
         val activeThread = thread
-        activeThread?.let { t ->
-            runCatching { t.join(700) }
-            if (t.isAlive) {
+        if (activeThread != null && activeThread !== Thread.currentThread()) {
+            try {
+                activeThread.join(700)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+            if (activeThread.isAlive) {
                 releaseRecorderOnce(activeRecorder)
-                runCatching { t.join(300) }
+                try {
+                    activeThread.join(400)
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
             }
         }
         releaseRecorderOnce(activeRecorder)
         thread = null
-        recorder = null
+        if (recorder === activeRecorder) recorder = null
         wakeDelivered.set(false)
     }
 
     companion object {
         private const val ZERO_FRAMES_FALLBACK_THRESHOLD = 20
         private const val ZERO_FRAMES_ERROR_THRESHOLD = 35
+        internal const val PENDING_WAKE_TIMEOUT_MS = 1_500L
 
         internal fun sourceName(source: Int): String = when (source) {
             MediaRecorder.AudioSource.VOICE_RECOGNITION -> "VOICE_RECOGNITION"

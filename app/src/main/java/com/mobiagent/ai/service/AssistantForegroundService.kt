@@ -18,6 +18,7 @@ import androidx.core.content.ContextCompat
 import com.mobiagent.ai.MobiAgentApplication
 import com.mobiagent.ai.MainActivity
 import com.mobiagent.ai.assistant.AssistantState
+import com.mobiagent.ai.util.FatalErrors
 import com.mobiagent.ai.voice.VoiceDiagnostics
 import com.mobiagent.ai.wake.LocalWakeWordEngine
 import com.mobiagent.ai.wake.SpeechRecognizerWakeWordEngine
@@ -53,9 +54,14 @@ class AssistantForegroundService : Service() {
             container = (application as MobiAgentApplication).container
             createChannel()
         } catch (e: Throwable) {
+            FatalErrors.rethrowIfFatal(e)
             android.util.Log.e("AssistantFGS", "onCreate failed: ${e.javaClass.simpleName}: ${e.message}", e)
             // Cannot recover; stop self to avoid a stuck service.
-            try { stopSelf() } catch (_: Throwable) { }
+            try {
+                stopSelf()
+            } catch (stopError: Throwable) {
+                FatalErrors.rethrowIfFatal(stopError)
+            }
         }
     }
 
@@ -95,6 +101,7 @@ class AssistantForegroundService : Service() {
             foregroundStarted = true
             VoiceDiagnostics.record("Service", "foreground started type=$type")
         } catch (e: Throwable) {
+            FatalErrors.rethrowIfFatal(e)
             VoiceDiagnostics.record("Service", "startForeground failed: ${e.javaClass.simpleName}: ${e.message}", isError = true)
             container.stateStore.set(AssistantState.ERROR)
             stopSelf()
@@ -120,7 +127,7 @@ class AssistantForegroundService : Service() {
                 if (foregroundStarted) {
                     val text = notificationTextFor(state)
                     val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                    runCatching { manager.notify(NOTIFICATION_ID, buildNotification(text)) }
+                    FatalErrors.runCatchingNonFatal { manager.notify(NOTIFICATION_ID, buildNotification(text)) }
                 }
             }
         }
@@ -145,11 +152,11 @@ class AssistantForegroundService : Service() {
             // microphone permission was missing before any session started.
             val preservePermission = container.stateStore.get() == AssistantState.PERMISSION_REQUIRED &&
                 !container.conversationManager.isActive()
-            runCatching { stopAssistant() }
+            FatalErrors.runCatchingNonFatal { stopAssistant() }
             if (preservePermission) container.stateStore.set(AssistantState.PERMISSION_REQUIRED)
         }
         if (foregroundStarted) {
-            runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+            FatalErrors.runCatchingNonFatal { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
             foregroundStarted = false
         }
         serviceScope.cancel()
@@ -164,16 +171,16 @@ class AssistantForegroundService : Service() {
         if (container.stateStore.get() == AssistantState.OFF) return
         wakeSetupJob?.cancel()
         wakeSetupJob = serviceScope.launch {
-            val mode = runCatching { container.prefsStore.prefs.first().wakeEngineMode }.getOrDefault("auto")
+            val mode = FatalErrors.runCatchingNonFatal { container.prefsStore.prefs.first().wakeEngineMode }.getOrDefault("auto")
             val skipVosk = forcePlatformFallback || mode == "platform" || voskFallbackActivated.get()
             if (!skipVosk) {
-                if (!runCatching { WakeWordModelProvisioner.isInstalled(this@AssistantForegroundService) }.getOrDefault(false)) {
+                if (!FatalErrors.runCatchingNonFatal { WakeWordModelProvisioner.isInstalled(this@AssistantForegroundService) }.getOrDefault(false)) {
                     container.stateStore.set(AssistantState.INITIALIZING)
                     VoiceDiagnostics.setModelStatus("extracting")
                     VoiceDiagnostics.record("VoskModel", "installing bundled model from APK assets")
                     container.notifyVoice("Preparing offline wake-word model…")
                     val startMs = System.currentTimeMillis()
-                    val result = runCatching {
+                    val result = FatalErrors.runCatchingNonFatal {
                         withContext(Dispatchers.IO) {
                             WakeWordModelDownloader(applicationContext).installBundledFromAssets()
                         }
@@ -213,9 +220,9 @@ class AssistantForegroundService : Service() {
         if (container.conversationManager.isBusy) return
         val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
         val voskInstalled = !forcePlatformFallback &&
-            runCatching { WakeWordModelProvisioner.isInstalled(this) }.getOrDefault(false)
+            FatalErrors.runCatchingNonFatal { WakeWordModelProvisioner.isInstalled(this) }.getOrDefault(false)
         val useVosk = voskInstalled && mode != "platform"
-        val userLang = runCatching { kotlinx.coroutines.runBlocking { container.prefsStore.prefs.first().responseLanguageTag } }.getOrDefault("en-US")
+        val userLang = FatalErrors.runCatchingNonFatal { kotlinx.coroutines.runBlocking { container.prefsStore.prefs.first().responseLanguageTag } }.getOrDefault("en-US")
         val engine: LocalWakeWordEngine = if (useVosk) {
             VoskWakeWordEngine(this, "hey mobi")
         } else {
@@ -247,8 +254,12 @@ class AssistantForegroundService : Service() {
                 VoiceDiagnostics.record("Wake", "mic released in ${releaseMs}ms; inline=${!inlineCommand.isNullOrBlank()}")
                 mainHandler.post {
                     if (container.stateStore.get() == AssistantState.OFF) return@post
-                    container.stateStore.set(AssistantState.WAKE_WORD_DETECTED)
-                    container.conversationManager.onWake(phrase, inlineCommand)
+                    // onWake() atomically rejects the handoff if a turn became busy in the
+                    // meantime and sets WAKE_WORD_DETECTED itself only after acceptance.
+                    val accepted = container.conversationManager.onWake(phrase, inlineCommand)
+                    if (!accepted) {
+                        VoiceDiagnostics.record("Wake", "handoff rejected by session (busy or inactive)")
+                    }
                 }
             }.apply {
                 name = "mobiagent-wake-handoff"
@@ -272,7 +283,7 @@ class AssistantForegroundService : Service() {
                     container.notifyVoice("Repairing offline wake-word model…")
                     wakeSetupJob?.cancel()
                     wakeSetupJob = serviceScope.launch {
-                        runCatching {
+                        FatalErrors.runCatchingNonFatal {
                             withContext(Dispatchers.IO) {
                                 WakeWordModelProvisioner.modelDir(applicationContext).deleteRecursively()
                             }
@@ -313,7 +324,7 @@ class AssistantForegroundService : Service() {
                 }
             }
         }
-        val started = runCatching { engine.start(onWake, onError, onReady) }
+        val started = FatalErrors.runCatchingNonFatal { engine.start(onWake, onError, onReady) }
             .onFailure { err ->
                 VoiceDiagnostics.record("WakeError", "start threw ($engineLabel): ${err.javaClass.simpleName}: ${err.message}", isError = true)
             }.isSuccess
@@ -343,7 +354,9 @@ class AssistantForegroundService : Service() {
             wakeEngine = null
             current
         }
-        runCatching { engineToStop?.stop() }
+        FatalErrors.runCatchingNonFatal { engineToStop?.stop() }.onFailure { err ->
+            VoiceDiagnostics.record("WakeError", "engine stop failed: ${err.javaClass.simpleName}: ${err.message}", isError = true)
+        }
     }
 
     private fun stopAssistant() {

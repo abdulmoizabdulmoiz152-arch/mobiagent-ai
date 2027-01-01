@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.provider.ContactsContract
 import androidx.core.content.ContextCompat
+import com.mobiagent.ai.util.FatalErrors
 
 data class ContactEntry(
     val displayName: String,
@@ -45,9 +46,10 @@ object ContactMatcher {
     fun match(query: String, contacts: List<ContactEntry>, maxCandidates: Int = 5): ContactLookupResult {
         val qNorm = normalizeName(query)
         if (qNorm.isEmpty()) return ContactLookupResult.NotFound(query)
-        val qTokens = significantTokens(qNorm).ifEmpty { qNorm.split(' ') }
+        val qTokens = significantTokens(qNorm)
 
         // Deduplicate by normalized phone digits (keep the richest display name).
+        // Comparing the last 10 digits treats +92..., 0092..., and 0... forms of the same line alike.
         val deduped = LinkedHashMap<String, ContactEntry>()
         for (entry in contacts) {
             val phoneKey = entry.normalizedPhone.filter { it.isDigit() }.takeLast(10)
@@ -55,6 +57,17 @@ object ContactMatcher {
             val existing = deduped[phoneKey]
             if (existing == null || entry.displayName.length > existing.displayName.length) {
                 deduped[phoneKey] = entry
+            }
+        }
+
+        // A query that is only an honorific ("Bhai", "Dr") must never fuzzy/partially select a
+        // contact like "Mukarram Bhai". Only an exact literal saved name can satisfy it.
+        if (qTokens.isEmpty()) {
+            val exact = deduped.values.filter { normalizeName(it.displayName) == qNorm }
+            return when {
+                exact.isEmpty() -> ContactLookupResult.NotFound(query)
+                exact.size == 1 -> ContactLookupResult.SingleMatch(exact.first())
+                else -> ContactLookupResult.MultipleMatches(exact.take(maxCandidates))
             }
         }
 
@@ -77,12 +90,14 @@ object ContactMatcher {
         }.sortedWith(compareByDescending<Pair<ContactEntry, Int>> { it.second }.thenBy { it.first.displayName.lowercase() })
 
         if (scored.isEmpty()) return ContactLookupResult.NotFound(query)
-        // If there is a unique exact match, prefer it cleanly.
-        val topScore = scored.first().second
-        val topGroup = scored.filter { it.second == topScore }.map { it.first }
+        val strong = scored.filter { it.second >= 75 }
         return when {
-            topGroup.size == 1 && (topScore >= 75 || scored.size == 1) ->
-                ContactLookupResult.SingleMatch(topGroup.first())
+            scored.size == 1 -> ContactLookupResult.SingleMatch(scored.first().first)
+            // One clear strong match, with only weak partial candidates behind it, is unambiguous.
+            strong.size == 1 && scored.first().second == strong.first().second ->
+                ContactLookupResult.SingleMatch(strong.first().first)
+            // Multiple plausible matches (including a strong top candidate plus another strong
+            // candidate, e.g. "Ali Raza" and "Muhammad Ali" for "Ali") must never be guessed.
             else -> ContactLookupResult.MultipleMatches(scored.map { it.first }.take(maxCandidates))
         }
     }
@@ -125,7 +140,7 @@ class ContactLookup(private val context: Context) {
             ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
             ContactsContract.CommonDataKinds.Phone.NUMBER
         )
-        runCatching {
+        val queryResult = FatalErrors.runCatchingNonFatal {
             context.contentResolver.query(
                 ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
                 projection,
@@ -146,6 +161,10 @@ class ContactLookup(private val context: Context) {
                     }
                 }
             }
+        }
+        if (queryResult.isFailure) {
+            if (queryResult.exceptionOrNull() is SecurityException) return ContactLookupResult.PermissionRequired
+            return ContactLookupResult.NotFound(clean)
         }
         return ContactMatcher.match(clean, entries)
     }

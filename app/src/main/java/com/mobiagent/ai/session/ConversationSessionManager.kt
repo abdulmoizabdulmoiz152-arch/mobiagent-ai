@@ -15,6 +15,7 @@ import androidx.core.content.ContextCompat
 import com.mobiagent.ai.assistant.AssistantState
 import com.mobiagent.ai.assistant.AssistantStateMachine
 import com.mobiagent.ai.assistant.AssistantStateStore
+import com.mobiagent.ai.util.FatalErrors
 import com.mobiagent.ai.voice.VoiceController
 import com.mobiagent.ai.voice.VoiceDiagnostics
 import kotlinx.coroutines.CancellationException
@@ -87,11 +88,11 @@ class ConversationSessionManager(
     @Volatile
     private var lastTranscriptAtMs: Long = 0L
 
-    fun onWake(phrase: String, inlineCommand: String? = null) {
-        if (!active.get()) return
+    fun onWake(phrase: String, inlineCommand: String? = null): Boolean {
+        if (!active.get()) return false
         if (!busy.compareAndSet(false, true)) {
             log("wake ignored: turn already in progress")
-            return
+            return false
         }
         retriedCapture = false
         val generation = turnGeneration.incrementAndGet()
@@ -101,10 +102,12 @@ class ConversationSessionManager(
         if (trimmedInline != null) {
             log("using inline command captured with wake phrase (len=${trimmedInline.length})")
             handleFinalText(trimmedInline, generation)
-            return
+            return true
         }
-        // Small delay lets the wake engine release the Android audio HAL before STT opens the mic.
+        // The wake engine has already released the microphone synchronously before onWake() is
+        // posted. Keep the HAL settle delay short so the first word of the command is not clipped.
         mainHandler.postDelayed({ startCapture(generation) }, WAKE_TO_CAPTURE_DELAY_MS)
+        return true
     }
 
     private fun isTurnCurrent(generation: Long): Boolean =
@@ -125,7 +128,7 @@ class ConversationSessionManager(
             finishTurn(generation)
             return
         }
-        if (!runCatching { SpeechRecognizer.isRecognitionAvailable(context) }.getOrDefault(false)) {
+        if (!FatalErrors.runCatchingNonFatal { SpeechRecognizer.isRecognitionAvailable(context) }.getOrDefault(false)) {
             log("capture blocked: SpeechRecognizer unavailable")
             setState(AssistantState.ERROR)
             onNotice("Speech recognition is not available on this device — use text input.")
@@ -241,6 +244,7 @@ class ConversationSessionManager(
             log("stt listening started language=$language")
             armTimeout(generation, captureId)
         } catch (e: Throwable) {
+            FatalErrors.rethrowIfFatal(e)
             log("capture start failed: ${e.javaClass.simpleName}: ${e.message}")
             destroyRecognizer()
             if (isTurnCurrent(generation)) {
@@ -325,6 +329,7 @@ class ConversationSessionManager(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
+                FatalErrors.rethrowIfFatal(e)
                 VoiceDiagnostics.record("Session", "voice turn failed: ${e.javaClass.simpleName}: ${e.message}", isError = true)
                 if (isTurnCurrent(generation)) {
                     onNotice("Voice request failed — please try again or type your command.")
@@ -343,7 +348,7 @@ class ConversationSessionManager(
                     if (cont.isActive) cont.resume(false)
                     return@suspendCancellableCoroutine
                 }
-                runCatching {
+                FatalErrors.runCatchingNonFatal {
                     voice.speak(text, locale) {
                         if (cont.isActive) cont.resume(true)
                     }
@@ -351,13 +356,13 @@ class ConversationSessionManager(
                     if (cont.isActive) cont.resume(false)
                 }
                 cont.invokeOnCancellation {
-                    runCatching { voice.stopSpeaking() }
+                    FatalErrors.runCatchingNonFatal { voice.stopSpeaking() }
                 }
             }
         }
         if (completed == null) {
             log("tts wait timed out")
-            runCatching { voice.stopSpeaking() }
+            FatalErrors.runCatchingNonFatal { voice.stopSpeaking() }
         } else {
             log("tts finished=$completed")
         }
@@ -419,8 +424,8 @@ class ConversationSessionManager(
         val rec = recognizer
         recognizer = null
         if (rec != null) {
-            runCatching { rec.cancel() }
-            runCatching { rec.destroy() }
+            FatalErrors.runCatchingNonFatal { rec.cancel() }
+            FatalErrors.runCatchingNonFatal { rec.destroy() }
         }
     }
 
@@ -446,7 +451,7 @@ class ConversationSessionManager(
         turnJob?.cancel()
         turnJob = null
         destroyRecognizer()
-        runCatching { voice.stopSpeaking() }
+        FatalErrors.runCatchingNonFatal { voice.stopSpeaking() }
         stateStore.set(AssistantState.OFF)
         log("session stopped")
     }
@@ -469,7 +474,7 @@ class ConversationSessionManager(
         private const val TAG = "MobiVoice"
         const val CAPTURE_TIMEOUT_MS = 15_000L
         const val CAPTURE_RETRY_DELAY_MS = 900L
-        const val WAKE_TO_CAPTURE_DELAY_MS = 350L
+        const val WAKE_TO_CAPTURE_DELAY_MS = 150L
         const val POST_TTS_RESUME_DELAY_MS = 450L
         const val DUPLICATE_TRANSCRIPT_WINDOW_MS = 2_500L
         const val COMMAND_TIMEOUT_MS = 180_000L

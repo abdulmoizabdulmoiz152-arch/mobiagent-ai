@@ -6,6 +6,7 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import androidx.core.content.ContextCompat
+import com.mobiagent.ai.util.FatalErrors
 import java.util.concurrent.atomic.AtomicBoolean
 
 class AudioCapturePipeline(
@@ -14,8 +15,8 @@ class AudioCapturePipeline(
     private val onAudio: (ByteArray) -> Unit
 ) {
     private val running = AtomicBoolean(false)
-    private var recorder: AudioRecord? = null
-    private var thread: Thread? = null
+    @Volatile private var recorder: AudioRecord? = null
+    @Volatile private var thread: Thread? = null
 
     val isRunning: Boolean get() = running.get()
 
@@ -39,6 +40,7 @@ class AudioCapturePipeline(
                 minBuffer * 2
             )
         } catch (e: Throwable) {
+            FatalErrors.rethrowIfFatal(e)
             android.util.Log.e("AudioCapture", "AudioRecord init failed: ${e.javaClass.simpleName}: ${e.message}", e)
             return false
         }
@@ -51,40 +53,66 @@ class AudioCapturePipeline(
         try {
             r.startRecording()
         } catch (e: Throwable) {
+            FatalErrors.rethrowIfFatal(e)
             android.util.Log.e("AudioCapture", "startRecording failed", e)
             running.set(false)
-            r.release()
+            FatalErrors.runCatchingNonFatal { r.release() }
             recorder = null
             return false
         }
         thread = Thread {
-            val buffer = ShortArray(minBuffer)
-            while (running.get()) {
-                val read = r.read(buffer, 0, buffer.size)
-                if (read > 0) {
-                    val bytes = ByteArray(read * 2)
-                    var i = 0
-                    var j = 0
-                    while (i < read) {
-                        val s = buffer[i].toInt()
-                        bytes[j] = (s and 0xFF).toByte()
-                        bytes[j + 1] = ((s shr 8) and 0xFF).toByte()
-                        i++
-                        j += 2
+            try {
+                val buffer = ShortArray(minBuffer)
+                while (running.get()) {
+                    val read = r.read(buffer, 0, buffer.size)
+                    if (read < 0) break
+                    if (read > 0) {
+                        val bytes = ByteArray(read * 2)
+                        var i = 0
+                        var j = 0
+                        while (i < read) {
+                            val s = buffer[i].toInt()
+                            bytes[j] = (s and 0xFF).toByte()
+                            bytes[j + 1] = ((s shr 8) and 0xFF).toByte()
+                            i++
+                            j += 2
+                        }
+                        onAudio(bytes)
                     }
-                    onAudio(bytes)
                 }
+            } catch (e: Throwable) {
+                FatalErrors.rethrowIfFatal(e)
+                android.util.Log.e("AudioCapture", "capture loop failed: ${e.javaClass.simpleName}: ${e.message}", e)
+            } finally {
+                running.set(false)
             }
-        }.apply { isDaemon = true; start() }
+        }.apply {
+            name = "mobiagent-audio-capture"
+            isDaemon = true
+            start()
+        }
         return true
     }
 
     fun stop() {
         running.set(false)
-        thread?.join(500)
+        val activeRecorder = recorder
+        // Stop first so a blocked AudioRecord.read() wakes up before joining the worker thread.
+        if (activeRecorder != null) {
+            FatalErrors.runCatchingNonFatal { activeRecorder.stop() }
+        }
+        val activeThread = thread
         thread = null
-        runCatching { recorder?.stop() }
-        recorder?.release()
+        if (activeThread != null && activeThread !== Thread.currentThread()) {
+            try {
+                activeThread.join(700)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
         recorder = null
+        if (activeRecorder != null) {
+            FatalErrors.runCatchingNonFatal { activeRecorder.release() }
+        }
     }
 }

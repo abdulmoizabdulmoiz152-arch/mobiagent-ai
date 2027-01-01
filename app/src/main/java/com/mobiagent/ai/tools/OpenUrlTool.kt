@@ -1,5 +1,6 @@
 package com.mobiagent.ai.tools
 
+import com.mobiagent.ai.util.FatalErrors
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -74,7 +75,7 @@ class OpenAppTool(
     )
 
     private suspend fun allowlist(): Set<String> =
-        runCatching { prefsStore.prefs.first().allowedPackages }.getOrDefault(emptySet())
+        FatalErrors.runCatchingNonFatal { prefsStore.prefs.first().allowedPackages }.getOrDefault(emptySet())
 
     private fun resolvePackages(appRaw: String, pkgRaw: String): List<String> {
         if (pkgRaw.isNotEmpty()) return listOf(pkgRaw)
@@ -107,7 +108,7 @@ class OpenAppTool(
         val pm = context.packageManager
         val launchable = packages.filter { pm.getLaunchIntentForPackage(it) != null }
         if (launchable.isEmpty()) return "Package not installed or not launchable: ${packages.joinToString()}"
-        val allowed = runCatching { kotlinx.coroutines.runBlocking { allowlist() } }.getOrDefault(emptySet())
+        val allowed = FatalErrors.runCatchingNonFatal { kotlinx.coroutines.runBlocking { allowlist() } }.getOrDefault(emptySet())
         if (launchable.none { it in allowed }) {
             return "App (${launchable.joinToString()}) is installed, but not enabled in MobiAgent's App Allowlist. Open the Apps tab and allow it first."
         }
@@ -295,25 +296,50 @@ class MessagingDuplicateGuard(
     private val persist: (String) -> Unit = {}
 ) {
     private val recent = ConcurrentHashMap<String, Long>()
+    private val lock = Any()
+
+    private fun recipientKey(recipient: String): String {
+        val digits = recipient.filter { it.isDigit() }
+        return if (digits.length >= 5) {
+            digits.takeLast(10)
+        } else {
+            recipient.trim().lowercase().replace(Regex("\\s+"), " ")
+        }
+    }
 
     private fun key(recipient: String, text: String): String {
-        val normalized = recipient.filter { it.isDigit() } + "|" + text.trim().lowercase().replace(Regex("\\s+"), " ")
+        val normalized = recipientKey(recipient) + "|" + text.trim().lowercase().replace(Regex("\\s+"), " ")
         return MessageDigest.getInstance("SHA-256")
             .digest(normalized.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
     }
 
-    /** Returns true if an identical handoff was opened recently; records the attempt when not duplicate. */
-    fun checkAndRecord(recipient: String, text: String): Boolean {
+    /** Returns true if an identical recipient/message attempt happened within the guard window. */
+    fun isDuplicate(recipient: String, text: String): Boolean = synchronized(lock) {
         val k = key(recipient, text)
         val current = now()
         val last = recent[k] ?: persistence(k)?.toLongOrNull()
-        if (last != null && current - last in 0..windowMs) {
-            return true
-        }
+        last != null && current - last in 0..windowMs
+    }
+
+    /** Records an attempt only after the send/draft action was actually attempted (or accepted). */
+    fun recordAttempt(recipient: String, text: String) = synchronized(lock) {
+        val k = key(recipient, text)
+        val current = now()
         recent[k] = current
         persist("$k=$current")
-        return false
+        Unit
+    }
+
+    /**
+     * Compatibility helper for callers that check-and-record atomically (e.g. handoffs).
+     * New send flows should call [isDuplicate] early and [recordAttempt] only after the actual
+     * send/draft action so failed validation or UI preparation never consumes the guard.
+     */
+    fun checkAndRecord(recipient: String, text: String): Boolean = synchronized(lock) {
+        if (isDuplicate(recipient, text)) return@synchronized true
+        recordAttempt(recipient, text)
+        false
     }
 }
 
@@ -350,7 +376,7 @@ class WhatsAppSendTool(
     override val descriptor = ToolDescriptor(
         id = "whatsapp_send",
         displayName = "WhatsApp send",
-        description = "Open WhatsApp with a prefilled international phone number and draft message for review. Delivery is not claimed by MobiAgent.",
+        description = "Open WhatsApp with a prefilled international phone number and draft message for review. Delivery is not claimed by MobiAgent. For a saved contact name, use whatsapp_prepare_message instead.",
         inputHint = "{\"recipient\":\"+923001234567\",\"text\":\"Hello\"}",
         requiredArgs = listOf("recipient", "text"),
         risk = RiskLevel.R3_EXTERNAL_SIDE_EFFECT,
@@ -359,7 +385,7 @@ class WhatsAppSendTool(
     )
 
     private suspend fun allowlist(): Set<String>? =
-        prefsStore?.let { store -> runCatching { store.prefs.first().allowedPackages }.getOrDefault(emptySet()) }
+        prefsStore?.let { store -> FatalErrors.runCatchingNonFatal { store.prefs.first().allowedPackages }.getOrDefault(emptySet()) }
 
     private fun normalizedPhone(raw: String): String? {
         val trimmed = raw.trim()
@@ -373,14 +399,14 @@ class WhatsAppSendTool(
     override fun validate(arguments: JSONObject): String? {
         val recipient = arguments.optString("recipient").trim()
         val text = arguments.optString("text").trim()
-        if (recipient.isEmpty()) return "Provide 'recipient' as an international phone number (e.g., +923001234567). Contact-name lookup is not available without contacts permission, so ask the user for the number."
+        if (recipient.isEmpty()) return "Provide 'recipient' as an international phone number (e.g., +923001234567). To message a saved contact by name, use whatsapp_prepare_message."
         if (normalizedPhone(recipient) == null) return "'recipient' must be a phone number (5-15 digits, optional +)."
         if (text.isEmpty()) return "Provide 'text' (message body)"
         if (text.length > 4096) return "Message is too long (max 4096 characters)."
         val pm = context.packageManager
         val whatsappPkg = listOf("com.whatsapp", "com.whatsapp.w4b").firstOrNull { pm.getLaunchIntentForPackage(it) != null }
             ?: return "WhatsApp is not installed on this device."
-        val allowed = runCatching { prefsStore?.let { kotlinx.coroutines.runBlocking { allowlist() } } }.getOrNull()
+        val allowed = FatalErrors.runCatchingNonFatal { prefsStore?.let { kotlinx.coroutines.runBlocking { allowlist() } } }.getOrNull()
         if (allowed != null && whatsappPkg !in allowed) {
             return "WhatsApp ($whatsappPkg) is installed, but not enabled in MobiAgent's App Allowlist. Open the Apps tab and allow it first."
         }
@@ -392,7 +418,7 @@ class WhatsAppSendTool(
         val recipientRaw = arguments.optString("recipient").trim()
         val recipient = normalizedPhone(recipientRaw) ?: recipientRaw
         val text = arguments.optString("text").trim()
-        if (duplicateGuard.checkAndRecord(recipient, text)) {
+        if (duplicateGuard.isDuplicate(recipient, text)) {
             return ToolResult(
                 success = false,
                 message = "This exact WhatsApp draft was already opened recently. Check WhatsApp before retrying; delivery is NOT confirmed by MobiAgent.",
@@ -408,6 +434,8 @@ class WhatsAppSendTool(
                 return ToolResult(false, "Could not open WhatsApp", errorCode = ToolErrorCode.PLATFORM_UNSUPPORTED)
             }
             context.startActivity(intent)
+            // Record only after the draft handoff intent was actually accepted.
+            duplicateGuard.recordAttempt(recipient, text)
             ToolResult(
                 success = true,
                 message = "WhatsApp opened with a draft for $recipient ($text). Review and tap Send inside WhatsApp. Delivery status: NOT CONFIRMED — MobiAgent cannot verify that the message was sent.",

@@ -179,7 +179,7 @@ fun HomeScreen(
                     )
                     Text(
                         "Mic: ${voiceDiag.audioSource} · ${voiceDiag.engineMode} · level=${"%.2f".format(voiceDiag.lastRms)}" +
-                            if (voiceDiag.lastWakeTranscript.isNotBlank()) " · heard: \"${voiceDiag.lastWakeTranscript}\"" else "",
+                            if (voiceDiag.lastWakeTranscript.isNotBlank()) " · ${voiceDiag.lastWakeTranscript}" else "",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

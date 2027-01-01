@@ -41,9 +41,15 @@ fun ApprovalDialog(
             pending.editableKeys.associateWith { key -> originalPayload?.optString(key).orEmpty() }
         )
     }
-    val isMessaging = pending.toolId == "whatsapp_send" ||
-        pending.toolId == "whatsapp_prepare_message" ||
-        pending.toolId == "share_text_to_app"
+    val messagingNote = when (pending.toolId) {
+        "whatsapp_prepare_message" ->
+            "After you confirm, MobiAgent resolves the recipient name, opens WhatsApp, enters this exact message, and taps Send via Accessibility. Success is reported only if the composer clears and a new matching message is verified in chat. If the contact is ambiguous or Accessibility is unavailable, nothing is sent automatically; a manual draft handoff is reported as NOT sent and delivery is never claimed."
+        "whatsapp_send" ->
+            "MobiAgent opens WhatsApp with this phone number and draft. Delivery is NOT confirmed — you must review and tap Send inside WhatsApp, and MobiAgent cannot verify it was sent."
+        "share_text_to_app" ->
+            "MobiAgent opens the Android share sheet with this draft. Delivery is NOT confirmed — you choose the recipient and send inside the destination app."
+        else -> null
+    }
 
     AlertDialog(
         onDismissRequest = onCancel,
@@ -97,10 +103,9 @@ fun ApprovalDialog(
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontFamily.Monospace
                 )
-                if (isMessaging) {
+                if (messagingNote != null) {
                     Text(
-                        "MobiAgent opens the destination app with this draft. Delivery is NOT confirmed — " +
-                            "you must review and send inside the app, and MobiAgent cannot verify it was sent.",
+                        messagingNote,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.tertiary
                     )

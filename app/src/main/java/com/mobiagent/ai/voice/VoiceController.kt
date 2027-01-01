@@ -14,6 +14,7 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import com.mobiagent.ai.util.FatalErrors
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.util.Locale
@@ -40,7 +41,7 @@ class VoiceController(private val context: Context) {
     val voiceNotice: StateFlow<String?> = _voiceNotice
 
     val sttAvailable: Boolean
-        get() = runCatching { SpeechRecognizer.isRecognitionAvailable(context) }.getOrDefault(false)
+        get() = FatalErrors.runCatchingNonFatal { SpeechRecognizer.isRecognitionAvailable(context) }.getOrDefault(false)
 
     private var recognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
@@ -50,12 +51,12 @@ class VoiceController(private val context: Context) {
     private var utteranceDone: (() -> Unit)? = null
     private val utteranceTracker = UtteranceTracker()
     private val audioManager: AudioManager? =
-        runCatching { context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }.getOrNull()
+        FatalErrors.runCatchingNonFatal { context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }.getOrNull()
     private var ttsFocusRequest: AudioFocusRequest? = null
 
     private fun requestTtsAudioFocus() {
         val am = audioManager ?: return
-        runCatching {
+        FatalErrors.runCatchingNonFatal {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val req = ttsFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
                     .setAudioAttributes(
@@ -75,7 +76,7 @@ class VoiceController(private val context: Context) {
     private fun abandonTtsAudioFocus() {
         val am = audioManager ?: return
         val req = ttsFocusRequest ?: return
-        runCatching {
+        FatalErrors.runCatchingNonFatal {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 am.abandonAudioFocusRequest(req)
             }
@@ -248,14 +249,14 @@ class VoiceController(private val context: Context) {
 
     fun stopListening() {
         onMain {
-            runCatching { recognizer?.stopListening() }
+            FatalErrors.runCatchingNonFatal { recognizer?.stopListening() }
             _isListening.value = false
         }
     }
 
     fun cancelListening() {
         onMain {
-            runCatching { recognizer?.cancel() }
+            FatalErrors.runCatchingNonFatal { recognizer?.cancel() }
             _isListening.value = false
         }
     }
@@ -344,7 +345,7 @@ class VoiceController(private val context: Context) {
 
     fun stopSpeaking() {
         onMain {
-            runCatching { tts?.stop() }
+            FatalErrors.runCatchingNonFatal { tts?.stop() }
             utteranceTracker.clear()
             abandonTtsAudioFocus()
             _speaking.value = false
