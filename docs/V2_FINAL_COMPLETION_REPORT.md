@@ -1,8 +1,10 @@
+> **Status update (2027-01-01):** This document records the earlier 2026-12-29 completion phase and is kept as history. The current code is on branch `fix/v2-voice-whatsapp-intelligence`, code repair commit `780c6898dd9ce4a171913cca2307284553ec600b`. Current verified local results: 149 unit tests pass, lint 0 errors, debug APK 111,750,286 bytes with SHA-256 `2156532caf38cad4d1f0928745500d426dc18283bde7c4052c535736c6a9a82e`. Physical device remains **NOT DEVICE VERIFIED**. See `docs/V2_VOICE_WHATSAPP_REPAIR_REPORT.md` for the latest complete report.
+
 # MobiAgent AI V2 — Final Completion Report
 
 Date: 2026-12-29
-Branch: `feature/v2-always-on-screen-agent`
-Voice repair commit: `4c1c718c722ae4a6b7fc0b28929828a90d1d907e`
+Historical branch: `feature/v2-always-on-screen-agent`
+Historical voice repair commit: `4c1c718c722ae4a6b7fc0b28929828a90d1d907e`
 
 ## 1. Original PRD audit
 Read `MOBIAGENT_AI_MASTER_PACKAGE/docs/01_PRODUCT_PRD.md` completely. All 19 sections reviewed. UI spec `07_UI_UX_SPECIFICATION.md` consulted. Note: the PRD MVP originally specified push-to-talk and no always-on listener; the owner's later directives (always-on hands-free "Hey Mobi", central ON/OFF) supersede that MVP scope.

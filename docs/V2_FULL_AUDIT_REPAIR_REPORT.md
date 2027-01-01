@@ -1,8 +1,10 @@
+> **Status update (2027-01-01):** This is the historical full-system audit repair record. It was followed by the voice reliability + WhatsApp contact workflow repair on branch `fix/v2-voice-whatsapp-intelligence` (code repair commit `780c6898dd9ce4a171913cca2307284553ec600b`). Current local verification: 149 unit tests pass, lint 0 errors / 44 warnings, debug APK assembled (111,750,286 bytes, SHA-256 `2156532caf38cad4d1f0928745500d426dc18283bde7c4052c535736c6a9a82e`). Device remains **NOT DEVICE VERIFIED**. See `docs/V2_VOICE_WHATSAPP_REPAIR_REPORT.md`.
+
 # MobiAgent AI V2 — Full-System Audit & Root-Cause Repair Report
 
-Date: 2026-12-30
-Base commit: `312ebc6181f571cd5141314de01e483763c22f35` (`feature/v2-always-on-screen-agent`)
-Repair branch: `fix/v2-full-system-audit-repair`
+Date: 2026-12-30 (historical)
+Base commit: `312ebc6181f571cd5141314de01e483763c22f35`
+Historical repair branch: `fix/v2-full-system-audit-repair`
 Target device: Nokia 3.4, Android 12 (API 31), 4GB RAM
 
 ## 1. Executive Summary
